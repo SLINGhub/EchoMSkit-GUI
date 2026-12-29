@@ -1657,13 +1657,12 @@ function plotHeight(chart) {
 
 /* splits the time axis at the midpoints between neighbouring windows, so
 adjacent plots meet without showing the same stretch of trace twice */
-function wellLocalDomain(sample, well) {
+function wellLocalDomain(sample, well, index = sample.wells.indexOf(well)) {
   const points = sample.points;
   const bounds = (entry) => ({
     left: points[entry.startIndex]?.rt ?? entry.rtStart,
     right: points[entry.endIndex]?.rt ?? entry.rtEnd,
   });
-  const index = sample.wells.indexOf(well);
   const { left, right } = bounds(well);
   const previous = index > 0 ? bounds(sample.wells[index - 1]).right : null;
   const next = index + 1 < sample.wells.length ? bounds(sample.wells[index + 1]).left : null;
@@ -1686,8 +1685,9 @@ function wellLocalDomain(sample, well) {
 // finds the strongest point inside a time window
 function peakInWindow(points, rtStart, rtEnd) {
   let peak = null;
-  for (const point of points) {
-    if (point.rt < rtStart || point.rt > rtEnd) continue;
+  for (let i = firstPointAtOrAfter(points, rtStart); i < points.length; i += 1) {
+    const point = points[i];
+    if (point.rt > rtEnd) break;
     if (!peak || point.intensity > peak.intensity) peak = point;
   }
   return peak;
@@ -1696,9 +1696,10 @@ function peakInWindow(points, rtStart, rtEnd) {
 // collects candidate local maxima for peak matching
 function localPeakCandidates(points, rtStart, rtEnd, limit = 12) {
   const peaks = [];
-  for (let index = 1; index < points.length - 1; index += 1) {
+  const first = Math.max(1, firstPointAtOrAfter(points, rtStart));
+  for (let index = first; index < points.length - 1; index += 1) {
     const point = points[index];
-    if (point.rt < rtStart || point.rt > rtEnd) continue;
+    if (point.rt > rtEnd) break;
     if (
       point.intensity >= points[index - 1].intensity &&
       point.intensity >= points[index + 1].intensity
@@ -1717,13 +1718,7 @@ function localPeakCandidates(points, rtStart, rtEnd, limit = 12) {
 
 // finds the strongest signal in a displayed range
 function maximumInRange(points, rtStart, rtEnd) {
-  let max = 0;
-  for (const point of points) {
-    if (point.rt >= rtStart && point.rt <= rtEnd) {
-      max = Math.max(max, point.intensity);
-    }
-  }
-  return max;
+  return Math.max(0, peakInWindow(points, rtStart, rtEnd)?.intensity ?? 0);
 }
 
 // formats retention time for tooltips
@@ -1795,52 +1790,59 @@ function calculateArea(points, startIndex, endIndex) {
 }
 
 // samples intensity between measured points
-function interpolatedIntensity(points, rt) {
+function interpolatedIntensity(points, rt, index = firstPointAtOrAfter(points, rt)) {
   if (!points.length) return 0;
   if (rt <= points[0].rt) return points[0].intensity;
   const last = points[points.length - 1];
   if (rt >= last.rt) return last.intensity;
-  let low = 0;
-  let high = points.length - 1;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (points[mid].rt < rt) low = mid + 1;
-    else high = mid;
-  }
-  const right = points[low];
-  const left = points[low - 1] ?? right;
+  const right = points[index];
+  const left = points[index - 1] ?? right;
   const span = Math.max(right.rt - left.rt, Number.EPSILON);
   const amount = (rt - left.rt) / span;
   return left.intensity + (right.intensity - left.intensity) * amount;
 }
 
 // turns one mound into a comparable shape vector
-function normalizedProfile(points, rtStart, rtEnd, count = autoShift.points) {
+function normalizedProfile(points, rtStart, rtEnd, count = autoShift.points, scratch) {
   if (!points.length || rtEnd <= rtStart || count < 2) return null;
   const first = points[0].rt;
   const last = points[points.length - 1].rt;
   if (rtStart < first || rtEnd > last) return null;
-  const values = [];
+  // each interpolation is at or after the previous one
+  const values = scratch ?? new Float64Array(count);
+  let next = firstPointAtOrAfter(points, rtStart);
+  let baseline = Infinity;
+  const span = rtEnd - rtStart;
   for (let index = 0; index < count; index += 1) {
-    const amount = index / (count - 1);
-    values.push(interpolatedIntensity(points, rtStart + (rtEnd - rtStart) * amount));
+    const rt = rtStart + span * (index / (count - 1));
+    while (next < points.length && points[next].rt < rt) next += 1;
+    values[index] = interpolatedIntensity(points, rt, next);
+    baseline = Math.min(baseline, values[index]);
   }
-  const baseline = Math.min(...values);
-  const shifted = values.map((value) => Math.max(0, value - baseline));
-  const signal = Math.max(...shifted);
+  // adding the span back can round to a different time than the actual end
+  const rightEdge = rtStart + span === rtEnd ? values[count - 1] : interpolatedIntensity(points, rtEnd);
+  const edgeMax = Math.max(values[0], rightEdge);
+  let signal = 0;
+  let squared = 0;
+  for (let i = 0; i < count; i += 1) {
+    const value = Math.max(0, values[i] - baseline);
+    signal = Math.max(signal, value);
+    squared += value * value;
+    values[i] = value;
+  }
   if (signal < autoShift.minSignal) return null;
-  const norm = Math.sqrt(shifted.reduce((sum, value) => sum + value * value, 0));
+  const norm = Math.sqrt(squared);
   if (norm <= 0) return null;
-  return {
-    values: shifted.map((value) => value / norm),
-    signal,
-  };
+  for (let i = 0; i < count; i += 1) values[i] /= norm;
+  return { values, signal, edgeMax };
 }
 
 // scores how similarly two mound shapes point
 function cosineSimilarity(left, right) {
   if (!left || !right || left.length !== right.length) return 0;
-  return left.reduce((sum, value, index) => sum + value * right[index], 0);
+  let sum = 0;
+  for (let i = 0; i < left.length; i += 1) sum += left[i] * right[i];
+  return sum;
 }
 
 // averages selected reference mound shapes
@@ -1888,17 +1890,20 @@ function averageReferenceProfile(references) {
   };
 }
 
-// estimates the native spacing between scan points
+// the scan times are immutable and shared by all wells of an acquisition
+const scanSpacing = new WeakMap();
 function medianPointSpacing(points) {
   if (points.length < 2) return 0.005;
+  if (scanSpacing.has(points)) return scanSpacing.get(points);
   const gaps = [];
   for (let index = 1; index < points.length; index += 1) {
     const gap = points[index].rt - points[index - 1].rt;
     if (gap > 0 && Number.isFinite(gap)) gaps.push(gap);
   }
-  if (!gaps.length) return 0.005;
   gaps.sort((left, right) => left - right);
-  return gaps[Math.floor(gaps.length / 2)];
+  const median = gaps[Math.floor(gaps.length / 2)] ?? 0.005;
+  scanSpacing.set(points, median);
+  return median;
 }
 
 // compares a nearby candidate window to the reference shape
@@ -1915,11 +1920,10 @@ function bestAutoShift(chart, referenceProfile) {
   const step = Math.max(0.002, Math.min(0.01, medianPointSpacing(points)));
   const searchStart = Math.max(first, baseStart - maxShift);
   const searchEnd = Math.min(last, baseStart + width + maxShift);
+  const scratch = new Float64Array(autoShift.points);
   const scoreAt = (start) => {
     const end = start + width;
     if (start < first || end > last) return null;
-    const profile = normalizedProfile(points, start, end);
-    if (!profile) return null;
     const peak = peakInWindow(points, start, end);
     if (!peak) return null;
     const apexFraction = (peak.rt - start) / width;
@@ -1929,9 +1933,8 @@ function bestAutoShift(chart, referenceProfile) {
     ) {
       return null;
     }
-    const leftEdge = interpolatedIntensity(points, start);
-    const rightEdge = interpolatedIntensity(points, end);
-    if (peak.intensity <= Math.max(leftEdge, rightEdge) * 1.08 + 1) return null;
+    const profile = normalizedProfile(points, start, end, autoShift.points, scratch);
+    if (!profile || peak.intensity <= profile.edgeMax * 1.08 + 1) return null;
     const shift = start - baseStart;
     const distancePenalty = maxShift > 0 ? Math.min(Math.abs(shift) / maxShift, 1) * 0.05 : 0;
     const score = cosineSimilarity(referenceProfile.values, profile.values);
@@ -2099,11 +2102,11 @@ function toggleChartReference(chart) {
 }
 
 // chooses the first x and y window for a chart
-function initialChartView(sample, well) {
+function initialChartView(sample, well, wellIndex) {
   let rtStart = elements.visualizerRtStart.valueAsNumber || 0;
   let rtEnd = elements.visualizerRtEnd.valueAsNumber || 0;
   if (!visualizer.rangeManuallySet || rtEnd <= rtStart) {
-    const local = wellLocalDomain(sample, well);
+    const local = wellLocalDomain(sample, well, wellIndex);
     rtStart = local.start;
     rtEnd = local.end;
   }
@@ -2138,7 +2141,7 @@ function initialChartView(sample, well) {
 // combines chart view and y zoom into draw limits
 function visualizerDomain(chart) {
   if (!chart.view) {
-    chart.view = initialChartView(chart.sample, chart.well);
+    chart.view = initialChartView(chart.sample, chart.well, chart.wellIndex);
   }
   return {
     rtStart: chart.view.rtStart,
@@ -2597,7 +2600,7 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
 }
 
 // builds one interactive plot shell
-function createChart(sample, well, index) {
+function createChart(sample, well, wellIndex) {
   const { width, height } = visualizerDimensions();
   const shell = document.createElement("article");
   shell.className = "visualizer-chart-shell";
@@ -2660,10 +2663,10 @@ function createChart(sample, well, index) {
     ySlider,
     sample,
     well,
-    index,
+    wellIndex,
     width,
     height,
-    view: initialChartView(sample, well),
+    view: initialChartView(sample, well, wellIndex),
     axisLabels: null,
     axisLabelTimer: null,
     hoverX: null,
@@ -2838,8 +2841,8 @@ function renderVisualizerCharts(data, options = {}) {
   elements.visualizerAnalyte.textContent = data.transition;
   const jobs = [];
   for (const sample of data.samples) {
-    for (const well of sample.wells) {
-      jobs.push({ sample, well });
+    for (const [wellIndex, well] of sample.wells.entries()) {
+      jobs.push({ sample, well, wellIndex });
     }
   }
   let cursor = 0;
@@ -2860,7 +2863,7 @@ function renderVisualizerCharts(data, options = {}) {
     const deadline = performance.now() + 12;
     while (cursor < jobs.length && performance.now() < deadline) {
       const job = jobs[cursor];
-      visualizer.charts.push(createChart(job.sample, job.well, cursor));
+      visualizer.charts.push(createChart(job.sample, job.well, job.wellIndex));
       cursor += 1;
     }
     if (cursor < jobs.length) {
@@ -2924,7 +2927,7 @@ function redrawVisualizerCharts(options = {}) {
     chart.frame.style.width = `${width}px`;
     chart.frame.style.height = `${height}px`;
     if (options.resetView === true) {
-      chart.view = initialChartView(chart.sample, chart.well);
+      chart.view = initialChartView(chart.sample, chart.well, chart.wellIndex);
       settleChartAxisLabels(chart, true);
     }
     redrawChart(chart);

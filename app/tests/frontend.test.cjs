@@ -369,3 +369,51 @@ test("point size is a display preference and preserves pending edits mid-render"
   assert.equal(app.get("visualizer.charts[0].hasEdit"), true);
   assert.equal(app.get("visualizer.pendingSave.kind"), "reference");
 });
+
+test("scan searches include both edges and keep the first equal apex", () => {
+  const app = loadApp();
+  const points = [[0, 50], [1, 2], [1, 4], [2, 4], [3, 1], [4, 50]]
+    .map(([rt, intensity]) => ({ rt, intensity }));
+  const peak = app.get("peakInWindow");
+  const maximum = app.get("maximumInRange");
+  assert.equal(peak(points, 1, 2), points[2]);
+  assert.equal(peak(points, 1, 1), points[2]);
+  assert.equal(peak(points, 1.1, 1.9), null);
+  assert.equal(maximum(points, 1, 3), 4);
+  assert.equal(maximum(points, 1.1, 1.9), 0);
+  assert.equal(maximum([], 0, 1), 0);
+  assert.deepEqual(Array.from(app.get("localPeakCandidates")(points, 1, 3)), [points[2], points[3]]);
+});
+
+test("resampling from a moving scan index matches independent interpolation exactly", () => {
+  const app = loadApp();
+  const points = [[0, 0], [0.2, 1], [0.2, 4], [0.55, 80], [1, 9], [1, 10]]
+    .map(([rt, intensity]) => ({ rt, intensity }));
+  const profile = app.get("normalizedProfile");
+  const interpolate = app.get("interpolatedIntensity");
+  const scratch = new Float64Array(64);
+  const reference = profile(points, 0, 1);
+  const saved = Array.from(reference.values);
+  for (const [start, end] of [[0, 1], [0.1, 0.95], [0.2, 0.9], [0.3, 1]]) {
+    const raw = Array.from({ length: 64 }, (_, i) => interpolate(points, start + (end - start) * (i / 63)));
+    const shifted = raw.map(y => Math.max(0, y - Math.min(...raw)));
+    const norm = Math.sqrt(shifted.reduce((sum, v) => sum + v * v, 0));
+    const result = profile(points, start, end, 64, scratch);
+    assert.equal(result.values, scratch);
+    assert.equal(result.edgeMax, Math.max(interpolate(points, start), interpolate(points, end)));
+    assert.deepEqual(Array.from(result.values), shifted.map(v => v / norm));
+  }
+  assert.deepEqual(Array.from(reference.values), saved);
+  assert.equal(profile(points, 0.1, 0.1), null);
+  assert.equal(profile(points, 0.8, 1.1), null);
+});
+
+test("auto-shift reuses spacing only for the same trace and ignores blank wells", () => {
+  const app = loadApp();
+  const spacing = app.get("medianPointSpacing");
+  const first = [0, 2, 2, 3, 6].map(rt => ({ rt, intensity: 0 }));
+  assert.equal(spacing(first), 2);
+  assert.equal(spacing(first.map(p => ({ ...p, rt: p.rt * 2 }))), 4);
+  const blank = { sample: { points: first }, integration: { area: 0 } };
+  assert.equal(app.get("bestAutoShift")(blank, { width: 1, values: [1, 0] }), null);
+});
