@@ -106,7 +106,7 @@ test("resizing charts preserves unsaved bounds, references and pending save", ()
     visualizer.data = { transition: "A", samples: [], globalIntensityMax: 10 };
     visualizer.pendingSave = { kind: "reference" };
     visualizer.charts = [{
-      width: 420, height: 190, frame: { style: {} },
+      width: 420, height: 190, frame: { style: {} }, shell: { style: {} },
       integration: { rtStart: 2, rtEnd: 4 }, originalIntegration: { rtStart: 1, rtEnd: 5 },
       hasEdit: true, isReference: true, view: { rtStart: 0, rtEnd: 6, yMax: 10 },
     }];
@@ -134,7 +134,7 @@ test("changing the displayed RT window preserves unsaved integration bounds", ()
     visualizer.data = { globalIntensityMax: 10 };
     visualizer.rangeManuallySet = true;
     visualizer.charts = [{
-      width: 420, height: 190, frame: { style: {} },
+      width: 420, height: 190, frame: { style: {} }, shell: { style: {} },
       sample: { points: [{ rt: 0, intensity: 1 }, { rt: 5, intensity: 8 }, { rt: 10, intensity: 1 }] },
       well: { rtStart: 1, rtEnd: 6, startIndex: 0, endIndex: 2, height: 8 },
       integration: { rtStart: 2, rtEnd: 4 }, originalIntegration: { rtStart: 1, rtEnd: 6 },
@@ -416,4 +416,43 @@ test("auto-shift reuses spacing only for the same trace and ignores blank wells"
   assert.equal(spacing(first.map(p => ({ ...p, rt: p.rt * 2 }))), 4);
   const blank = { sample: { points: first }, integration: { area: 0 } };
   assert.equal(app.get("bestAutoShift")(blank, { width: 1, values: [1, 0] }), null);
+});
+
+test("offscreen wells keep their areas and edits while the canvas is released", () => {
+  const app = loadApp();
+  app.evaluate(`
+    let notify, painted = [], disconnected = false;
+    IntersectionObserver = class {
+      constructor(callback) { notify = (target, visible) =>
+        callback([{ target, isIntersecting: visible }], this); }
+      observe() {}
+      disconnect() { disconnected = true; }
+    };
+    const chart = {
+      shell: {}, canvas: {}, areaLabel: {}, integration: { area: 0 },
+      hoverIndex: 12, hasEdit: true, isReference: true
+    };
+    visualizer.charts = [chart];
+    observeChart(chart);
+    drawChart(chart);
+    chart.integration.area = 0.12345;
+    drawChart(chart);
+    drawChart = (target, hover) => {
+      target.canvas.width = 840;
+      target.canvas.height = 380;
+      painted.push(hover);
+    };
+  `);
+  assert.equal(app.get("chart.canvas.width"), 0);
+  assert.equal(app.get("chart.areaLabel.textContent"), "area 0.123");
+  app.evaluate("notify(chart.shell, true); notify(chart.shell, false);");
+  assert.equal(app.get("chart.canvas.width + chart.canvas.height"), 0);
+  app.evaluate("notify(chart.shell, true);");
+  assert.equal(app.get("chart.canvas.width"), 840);
+  assert.equal(app.get("painted.join()"), "12,12");
+  assert.equal(app.get("chart.hasEdit && chart.isReference"), true);
+  app.evaluate("clearChartGrid(); notify(chart.shell, false); notify(chart.shell, true);");
+  assert.equal(app.get("disconnected"), true);
+  assert.equal(app.get("painted.length"), 2);
+  assert.equal(app.get("chart.canvas.width"), 0);
 });

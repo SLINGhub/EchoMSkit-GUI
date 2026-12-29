@@ -466,14 +466,33 @@ function markDataEditorDirty() {
   dataEditorStatus("Unsaved changes");
 }
 
-// builds a table cell input
-function dataEditorCell(value, onInput) {
+// keeps the live inputs in place when the table grows
+function appendEditorCell(row, value, tag = "td") {
+  const cell = document.createElement(tag);
   const input = document.createElement("input");
   input.type = "text";
   input.value = value ?? "";
   input.disabled = Boolean(dataEditor.viewingBackup);
-  input.addEventListener("input", onInput);
-  return input;
+  cell.append(input);
+  row.append(cell);
+}
+
+function appendEditorRow(body, columns, values = [], index = body.rows.length) {
+  const row = document.createElement("tr");
+  const number = document.createElement("th");
+  number.className = "row-number";
+  const button = document.createElement("button");
+  button.className = "delete-row";
+  button.type = "button";
+  button.textContent = String(index + 1);
+  button.title = "delete row";
+  button.disabled = Boolean(dataEditor.viewingBackup);
+  number.append(button);
+  row.append(number);
+  for (let column = 0; column < columns; column += 1) {
+    appendEditorCell(row, values[column]);
+  }
+  body.append(row);
 }
 
 // reads the current editor controls
@@ -542,39 +561,21 @@ function renderDataEditorContent(content) {
   corner.className = "row-number";
   corner.textContent = "#";
   headerRow.append(corner);
-  for (const header of headers) {
-    const th = document.createElement("th");
-    th.append(dataEditorCell(header, markDataEditorDirty));
-    headerRow.append(th);
-  }
+  for (const header of headers) appendEditorCell(headerRow, header, "th");
   thead.append(headerRow);
 
   const tbody = document.createElement("tbody");
-  rows.forEach((row, rowIndex) => {
-    const tr = document.createElement("tr");
-    const rowNumber = document.createElement("th");
-    rowNumber.className = "row-number";
-    const deleteButton = document.createElement("button");
-    deleteButton.className = "delete-row";
-    deleteButton.type = "button";
-    deleteButton.textContent = String(rowIndex + 1);
-    deleteButton.title = "delete row";
-    deleteButton.disabled = Boolean(dataEditor.viewingBackup);
-    deleteButton.addEventListener("click", () => {
-      tr.remove();
-      [...tbody.querySelectorAll(".delete-row")].forEach((button, index) => {
-        button.textContent = String(index + 1);
-      });
-      markDataEditorDirty();
-    });
-    rowNumber.append(deleteButton);
-    tr.append(rowNumber);
-    for (let column = 0; column < headers.length; column += 1) {
-      const td = document.createElement("td");
-      td.append(dataEditorCell(row[column] ?? "", markDataEditorDirty));
-      tr.append(td);
+  rows.forEach((row, index) => appendEditorRow(tbody, headers.length, row, index));
+  table.addEventListener("input", markDataEditorDirty);
+  tbody.addEventListener("click", (event) => {
+    if (dataEditor.viewingBackup || !event.target.matches(".delete-row")) return;
+    const row = event.target.closest("tr");
+    let number = row.sectionRowIndex + 1;
+    for (let next = row.nextElementSibling; next; next = next.nextElementSibling) {
+      next.querySelector(".delete-row").textContent = String(number++);
     }
-    tbody.append(tr);
+    row.remove();
+    markDataEditorDirty();
   });
 
   table.append(thead, tbody);
@@ -805,10 +806,8 @@ function addDataEditorRow() {
   if (!dataEditor.current || dataEditor.current.format !== "csv" || dataEditor.viewingBackup) {
     return;
   }
-  const input = collectDataEditorInput();
-  dataEditor.content.headers = input.headers;
-  dataEditor.content.rows = [...input.rows, input.headers.map(() => "")];
-  renderDataEditorContent(dataEditor.content);
+  const table = elements.dataEditorBody.querySelector("table");
+  appendEditorRow(table.tBodies[0], table.tHead.rows[0].cells.length - 1);
   markDataEditorDirty();
 }
 
@@ -817,12 +816,10 @@ function addDataEditorColumn() {
   if (!dataEditor.current || dataEditor.current.format !== "csv" || dataEditor.viewingBackup) {
     return;
   }
-  const input = collectDataEditorInput();
-  const headers = [...input.headers, `Column ${input.headers.length + 1}`];
-  const rows = input.rows.map((row) => [...row, ""]);
-  dataEditor.content.headers = headers;
-  dataEditor.content.rows = rows;
-  renderDataEditorContent(dataEditor.content);
+  const table = elements.dataEditorBody.querySelector("table");
+  const header = table.tHead.rows[0];
+  appendEditorCell(header, `Column ${header.cells.length}`, "th");
+  for (const row of table.querySelectorAll("tbody tr")) appendEditorCell(row, "");
   markDataEditorDirty();
 }
 
@@ -878,8 +875,6 @@ function resetVisualizer() {
   visualizer.transitions = [];
   visualizer.search = "";
   visualizer.data = null;
-  visualizer.charts = [];
-  visualizer.hoveredChart = null;
   visualizer.backupLabels = {};
   visualizer.referenceIds.clear();
   visualizer.uniformView = null;
@@ -902,7 +897,7 @@ function resetVisualizer() {
   elements.visualizerAutoShift.disabled = true;
   elements.visualizerDeleteBackup.disabled = true;
   elements.visualizerRenameBackup.disabled = true;
-  elements.visualizerPlots.replaceChildren();
+  clearChartGrid();
   elements.visualizerView.classList.remove("has-plots");
   elements.visualizerEmpty.classList.remove("hidden");
   elements.visualizerAnalyte.textContent = "Choose a transition to render EchoMSkit chromatograms.";
@@ -1742,19 +1737,12 @@ function chartAxisLabels(chart) {
 }
 
 // updates x-axis labels after zooming settles
-function settleChartAxisLabels(chart, immediate = false) {
-  if (!chart) return;
+function settleChartAxisLabels(chart) {
   window.clearTimeout(chart.axisLabelTimer);
-  const applyLabels = () => {
-    if (!visualizer.charts.includes(chart)) return;
+  chart.axisLabelTimer = window.setTimeout(() => {
     chart.axisLabels = chartAxisLabels(chart);
     drawChart(chart, chart.hoverIndex);
-  };
-  if (immediate) {
-    applyLabels();
-  } else {
-    chart.axisLabelTimer = window.setTimeout(applyLabels, 500);
-  }
+  }, 500);
 }
 
 // formats intensity for tooltips
@@ -2233,8 +2221,7 @@ function redrawChart(chart, hoverIndex = null) {
 }
 
 // converts mouse x-position into retention time
-function chartRtAtClientX(chart, clientX) {
-  const rect = chart.canvas.getBoundingClientRect();
+function chartRtAtClientX(chart, clientX, rect = chart.canvas.getBoundingClientRect()) {
   const domain = visualizerDomain(chart);
   const localX = (clientX - rect.left) * chart.width / (rect.width || chart.width);
   const x = Math.max(
@@ -2249,13 +2236,12 @@ function chartRtAtClientX(chart, clientX) {
 }
 
 // finds the nearest point under the cursor
-function chartPointIndexAtClientX(chart, clientX) {
-  return nearestPoint(chart.sample.points, chartRtAtClientX(chart, clientX));
+function chartPointIndexAtClientX(chart, clientX, rect) {
+  return nearestPoint(chart.sample.points, chartRtAtClientX(chart, clientX, rect));
 }
 
 // checks whether the pointer is inside plot bounds
-function chartPointerInsidePlot(chart, event) {
-  const rect = chart.canvas.getBoundingClientRect();
+function chartPointerInsidePlot(chart, event, rect = chart.canvas.getBoundingClientRect()) {
   const x = (event.clientX - rect.left) * chart.width / (rect.width || chart.width);
   const y = (event.clientY - rect.top) * chart.height / (rect.height || chart.height);
   return (
@@ -2414,6 +2400,15 @@ function changePointSize() {
 // paints one chromatogram canvas
 function drawChart(chart, hoverIndex = null, tooltipText = null) {
   const { canvas, sample, well } = chart;
+  const integration = chart.integration ?? integrationFromWell(well);
+  if (chart.shownArea !== integration.area) {
+    chart.shownArea = integration.area;
+    const area = integration.area > 0 && integration.area < 1
+      ? integration.area.toPrecision(3)
+      : Math.round(integration.area).toLocaleString();
+    chart.areaLabel.textContent = `area ${area}`;
+  }
+  if (chart.visible === false) return;
   const { width, height } = chart;
   const ratio = Math.min(window.devicePixelRatio || 1, 2);
   const pixelWidth = Math.floor(width * ratio);
@@ -2434,7 +2429,6 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   const plotHeight = height - margins.top - margins.bottom;
   const domain = visualizerDomain(chart);
   const points = sample.points;
-  const integration = chart.integration ?? integrationFromWell(well);
   const x = (rt) => margins.left + ((rt - domain.rtStart) / (domain.rtEnd - domain.rtStart)) * plotWidth;
   const y = (intensity) => margins.top + plotHeight - Math.min(intensity, domain.yMax) / domain.yMax * plotHeight;
   const plotLeft = margins.left;
@@ -2559,13 +2553,6 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
       };
     }
   }
-  if (chart.shownArea !== integration.area) {
-    chart.shownArea = integration.area;
-    const area = integration.area > 0 && integration.area < 1
-      ? integration.area.toPrecision(3)
-      : Math.round(integration.area).toLocaleString();
-    chart.areaLabel.textContent = `area ${area}`;
-  }
   ctx.fillStyle = muted;
   ctx.font = "10px ui-monospace, Consolas, monospace";
   const axisLabels = chart.axisLabels ?? chartAxisLabels(chart);
@@ -2599,15 +2586,61 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   }
 }
 
+// keep edits and headings for every well, but only paint near the viewport
+const chartByShell = new WeakMap();
+let chartObserver = null;
+
+function clearChartGrid() {
+  chartObserver?.disconnect();
+  chartObserver = null;
+  for (const chart of visualizer.charts) {
+    window.clearTimeout(chart.axisLabelTimer);
+    if (chart.canvas?.width) chart.canvas.width = 0;
+  }
+  visualizer.charts = [];
+  visualizer.hoveredChart = null;
+  elements.visualizerPlots.replaceChildren();
+}
+
+function observeChart(chart) {
+  if (typeof IntersectionObserver === "undefined") return;
+  chartObserver ??= new IntersectionObserver((entries, observer) => {
+    if (observer !== chartObserver) return;
+    for (const entry of entries) {
+      const current = chartByShell.get(entry.target);
+      if (current.visible === entry.isIntersecting) continue;
+      current.visible = entry.isIntersecting;
+      if (current.visible) {
+        drawChart(current, current.hoverIndex);
+      } else {
+        current.canvas.width = 0;
+        current.canvas.height = 0;
+      }
+    }
+  }, { rootMargin: "600px" });
+  chart.visible = false;
+  chart.canvas.width = 0;
+  chart.canvas.height = 0;
+  chartByShell.set(chart.shell, chart);
+  chartObserver.observe(chart.shell);
+}
+
+function sizeChart(chart, width, height) {
+  chart.width = width;
+  chart.height = height;
+  chart.frame.style.width = `${width}px`;
+  chart.frame.style.height = `${height}px`;
+  // reserve the pan slider and grid gap even when content-visibility skips layout
+  chart.shell.style.containIntrinsicSize = `${width}px ${height + 21}px`;
+}
+
 // builds one interactive plot shell
-function createChart(sample, well, wellIndex) {
+function createChart(sample, well, wellIndex, fragment) {
   const { width, height } = visualizerDimensions();
   const shell = document.createElement("article");
   shell.className = "visualizer-chart-shell";
   const frame = document.createElement("div");
   frame.className = "visualizer-canvas-frame";
-  frame.style.width = `${width}px`;
-  frame.style.height = `${height}px`;
   const canvas = document.createElement("canvas");
   canvas.className = "visualizer-chart";
   const heading = document.createElement("div");
@@ -2649,7 +2682,7 @@ function createChart(sample, well, wellIndex) {
   panSlider.disabled = true;
   panSlider.title = "pan the zoomed graph left or right";
   shell.append(frame, panSlider);
-  elements.visualizerPlots.append(shell);
+  fragment.append(shell);
   const originalIntegration = integrationFromWell(well);
   const chart = {
     shell,
@@ -2664,8 +2697,6 @@ function createChart(sample, well, wellIndex) {
     sample,
     well,
     wellIndex,
-    width,
-    height,
     view: initialChartView(sample, well, wellIndex),
     axisLabels: null,
     axisLabelTimer: null,
@@ -2678,15 +2709,15 @@ function createChart(sample, well, wellIndex) {
     integration: { ...originalIntegration },
     hasEdit: false,
   };
+  sizeChart(chart, width, height);
   updateChartHeading(chart);
-  syncChartReferenceState(chart);
   referenceToggle.addEventListener("click", (event) => {
     event.stopPropagation();
     toggleChartReference(chart);
   });
   applyUniformViewToChart(chart);
   syncChartReferenceState(chart);
-  settleChartAxisLabels(chart, true);
+  observeChart(chart);
   let dragging = false;
   let dragStartIndex = 0;
   let dragStartClientX = 0;
@@ -2715,9 +2746,10 @@ function createChart(sample, well, wellIndex) {
   });
   canvas.addEventListener("pointermove", (event) => {
     visualizer.hoveredChart = chart;
-    const insidePlot = chartPointerInsidePlot(chart, event);
+    const rect = canvas.getBoundingClientRect();
+    const insidePlot = chartPointerInsidePlot(chart, event, rect);
     chart.hoverX = insidePlot ? event.clientX : null;
-    const pointIndex = chartPointIndexAtClientX(chart, event.clientX);
+    const pointIndex = chartPointIndexAtClientX(chart, event.clientX, rect);
     const point = sample.points[pointIndex];
     if (!dragging && chart.hoverIndex === pointIndex && chart.hoverInside === insidePlot) {
       return;
@@ -2825,14 +2857,12 @@ function renderVisualizerCharts(data, options = {}) {
   if (!options.keepUniformView) {
     visualizer.uniformView = null;
   }
+  clearChartGrid();
   visualizer.data = data;
-  visualizer.charts = [];
-  visualizer.hoveredChart = null;
   visualizer.pendingSave = null;
   visualizer.rendering = true;
   updateSaveButton();
   updateBackupButtons();
-  elements.visualizerPlots.replaceChildren();
   elements.visualizerView.classList.add("has-plots");
   elements.visualizerEmpty.classList.add("hidden");
   elements.visualizerCancel.classList.remove("hidden");
@@ -2860,12 +2890,14 @@ function renderVisualizerCharts(data, options = {}) {
   visualizerMessage(`Rendering 0 / ${jobs.length.toLocaleString()} plots...`);
   const drawBatch = () => {
     if (token !== visualizer.renderToken) return;
+    const fragment = document.createDocumentFragment();
     const deadline = performance.now() + 12;
     while (cursor < jobs.length && performance.now() < deadline) {
       const job = jobs[cursor];
-      visualizer.charts.push(createChart(job.sample, job.well, job.wellIndex));
+      visualizer.charts.push(createChart(job.sample, job.well, job.wellIndex, fragment));
       cursor += 1;
     }
+    elements.visualizerPlots.append(fragment);
     if (cursor < jobs.length) {
       visualizerMessage(`Rendering ${cursor.toLocaleString()} / ${jobs.length.toLocaleString()} plots...`);
       requestAnimationFrame(drawBatch);
@@ -2896,7 +2928,7 @@ async function renderSelectedTransition(options = {}) {
   cancelVisualizerRendering();
   const token = ++visualizer.loadToken;
   const projectPath = project.path;
-  elements.visualizerPlots.replaceChildren();
+  clearChartGrid();
   visualizerMessage("Loading transition data...");
   try {
     const data = isDesktop
@@ -2922,13 +2954,11 @@ function redrawVisualizerCharts(options = {}) {
   if (!visualizer.data || visualizer.rendering) return;
   const { width, height } = visualizerDimensions();
   for (const chart of visualizer.charts) {
-    chart.width = width;
-    chart.height = height;
-    chart.frame.style.width = `${width}px`;
-    chart.frame.style.height = `${height}px`;
+    sizeChart(chart, width, height);
     if (options.resetView === true) {
       chart.view = initialChartView(chart.sample, chart.well, chart.wellIndex);
-      settleChartAxisLabels(chart, true);
+      window.clearTimeout(chart.axisLabelTimer);
+      chart.axisLabels = chartAxisLabels(chart);
     }
     redrawChart(chart);
   }
@@ -3105,8 +3135,13 @@ async function bootstrap() {
     visualizer.uniformView = null;
     redrawVisualizerCharts({ resetView: true });
   });
+  let intensityQueued = false;
   elements.visualizerIntensity.addEventListener("input", () => {
-    if (!visualizer.rendering) {
+    if (visualizer.rendering || intensityQueued) return;
+    intensityQueued = true;
+    requestAnimationFrame(() => {
+      intensityQueued = false;
+      if (visualizer.rendering) return;
       const yMax = elements.visualizerIntensity.valueAsNumber || 0;
       for (const chart of visualizer.charts) {
         if (yMax > 0) {
@@ -3123,7 +3158,7 @@ async function bootstrap() {
         }
         redrawChart(chart);
       }
-    }
+    });
   });
   elements.visualizerSelectorExpand.addEventListener("click", () => {
     const collapsed = elements.visualizerToolbar.classList.toggle("selector-collapsed");
