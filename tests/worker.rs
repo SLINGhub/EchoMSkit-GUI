@@ -789,3 +789,84 @@ fn processing_files_in_parallel_keeps_acquisition_order_and_stops_writes_on_erro
     assert_eq!(project.read(untouched), "prior data");
     assert_eq!(project.read("long.csv"), csv);
 }
+
+fn cached_areas(project: &Project, reuse: bool) -> Output {
+    let cache = project.0.join("app-cache");
+    fs::create_dir_all(&cache).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_EchoMSkit"))
+        .env("ECHOMSKIT_PROJECT_DIR", &project.0)
+        .env("ECHOMSKIT_TRACE_CACHE", cache)
+        .env("ECHOMSKIT_REINTEGRATE", if reuse { "1" } else { "0" })
+        .arg("2only")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn reintegration_matches_full_extraction_after_edits_restores_and_target_changes() {
+    let project = Project::with_run();
+    project.succeed("1");
+    let windows = project.read("acq_time.csv");
+    let plot = project.0.join("misc/plot_run.wiff.bin");
+    let check = |reuse| {
+        let result = cached_areas(&project, reuse);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        let csv = project.read("long.csv");
+        let bytes = fs::read(&plot).unwrap();
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            project.succeed("2only")
+        );
+        assert_eq!(project.read("long.csv"), csv);
+        assert_eq!(fs::read(&plot).unwrap(), bytes);
+        (csv, bytes)
+    };
+    let original = check(false);
+    project.write("acq_time.csv", &windows.replace("0.176", "0.101"));
+    assert_ne!(check(true), original);
+    project.write("acq_time.csv", &windows);
+    assert_eq!(check(true), original);
+    let mut corrupted = original.1.clone();
+    corrupted[23..31].copy_from_slice(&1000_f64.to_le_bytes());
+    fs::write(&plot, &corrupted).unwrap();
+    assert_eq!(check(true), original);
+    fs::write(&plot, &original.1[4..]).unwrap();
+    assert_eq!(check(true), original);
+    project.write(
+        "param.txt",
+        "transition_list = 'transitions.csv'\nsample_duration = 6\nmass_tolerance = 0.0001\n",
+    );
+    let narrow = check(true);
+    assert_ne!(narrow.1, original.1);
+    project.write(
+        "transitions.csv",
+        &TRANSITIONS.replace("500,100", "500,101"),
+    );
+    assert_ne!(check(true).1, narrow.1);
+    project.write(
+        "transitions.csv",
+        "Name,Q1,Q3\nPrecursor,500,\nFrag,500,101\n",
+    );
+    check(true);
+}
+
+#[test]
+fn a_same_size_raw_edit_with_restored_mtime_cannot_reuse_old_points() {
+    let project = Project::with_run();
+    project.succeed("1");
+    assert!(cached_areas(&project, false).status.success());
+    let path = project.0.join(format!("{WIFF}.scan"));
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut data = fs::read(&path).unwrap();
+    data[20] = 0;
+    fs::write(&path, data).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let result = cached_areas(&project, true);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("does not start with sample 1"));
+}

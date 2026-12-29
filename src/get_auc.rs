@@ -1,6 +1,7 @@
 use crate::acq_time::{self, Split};
 use crate::common::{Acq, DATA_DIR, Param, read_acq_time};
 use crate::samples::SampleList;
+use crate::trace_cache::TraceCache;
 use crate::wiff::{Acquisition, Target, extract_xics, read_acquisition};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -36,10 +37,11 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
                 println!("{file:?}");
             }
             let plot = result.map_err(|error| format!("{file}: {error}"))?;
-            std::fs::write(
-                Path::new(MISCDIR).join(format!("plot_{file}.bin")),
-                plot.bytes,
-            )
+            let path = plot_path(file);
+            match plot.cache {
+                Some(cache) => cache.save(&Path::new(DATA_DIR).join(file), &path, &plot.bytes),
+                None => std::fs::write(path, &plot.bytes),
+            }
             .map_err(|error| format!("{file}: {error}"))?;
             dat_l.push(plot.rows);
         }
@@ -129,7 +131,12 @@ fn write_long(
     wtr.flush()
 }
 
+fn plot_path(file: &str) -> std::path::PathBuf {
+    Path::new(MISCDIR).join(format!("plot_{file}.bin"))
+}
+
 struct Plot {
+    cache: Option<TraceCache>,
     bytes: Vec<u8>,
     rows: Vec<Vec<RowDat>>,
 }
@@ -141,12 +148,24 @@ fn parse_auc(
     workers: usize,
 ) -> Result<Plot, Box<dyn Error>> {
     let wiff = Path::new(DATA_DIR).join(file);
+    let mut cache = TraceCache::open(&wiff);
     let acquisition = read_acquisition(&wiff)?;
     let targets = t_list
         .iter()
         .map(|trans| target(trans, &acquisition))
         .collect::<Result<Vec<_>, _>>()?;
-    let xics = extract_xics(&wiff, &acquisition, &targets, workers)?;
+    let cached = cache.as_mut().and_then(|cache| {
+        cache.set_targets(&targets);
+        cache.load(
+            &wiff,
+            &plot_path(file),
+            t_list.iter().map(|t| t.name.as_str()),
+        )
+    });
+    let xics = match cached {
+        Some(traces) => traces,
+        None => extract_xics(&wiff, &acquisition, &targets, workers)?,
+    };
     let splits = duration
         .and_then(|s| acq_time::splits(&acquisition, windows, s))
         .unwrap_or_default();
@@ -173,7 +192,11 @@ fn parse_auc(
         .zip(&xics)
         .map(|(trans, xic)| print_plot(&mut bufp, trans, xic, windows, &splits))
         .collect::<Result<_, _>>()?;
-    Ok(Plot { bytes: bufp, rows })
+    Ok(Plot {
+        cache,
+        bytes: bufp,
+        rows,
+    })
 }
 
 fn target(trans: &QQ, acquisition: &Acquisition) -> Result<Target, String> {

@@ -1964,6 +1964,7 @@ fn run_worker_command(
     worker: &Path,
     arg: &str,
     label: &str,
+    bounds_only: bool,
 ) -> Result<(), String> {
     let _ = app.emit(
         "worker-output",
@@ -1978,8 +1979,22 @@ fn run_worker_command(
         .arg(arg)
         .current_dir(project)
         .env("ECHOMSKIT_PROJECT_DIR", project)
+        .env_remove("ECHOMSKIT_TRACE_CACHE")
+        .env_remove("ECHOMSKIT_REINTEGRATE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if arg == AREA_STEP.0
+        && let Ok(dir) = app.path().app_cache_dir()
+    {
+        let cache = dir.join("traces");
+        if fs::create_dir_all(&cache).is_ok() {
+            command.env("ECHOMSKIT_TRACE_CACHE", cache);
+            if bounds_only {
+                command.env("ECHOMSKIT_REINTEGRATE", "1");
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -2031,7 +2046,7 @@ fn run_worker(
     let had_long_csv = project.join("long.csv").is_file();
 
     for (arg, label) in steps {
-        run_worker_command(&app, &project, &worker, arg, label)?;
+        run_worker_command(&app, &project, &worker, arg, label, steps == [AREA_STEP])?;
     }
     write_labeled_results(&project)?;
     cleanup_generated_long_csv(&project, had_long_csv)?;

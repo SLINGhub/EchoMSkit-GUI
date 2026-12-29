@@ -1,8 +1,10 @@
 mod acq_time;
 mod common;
+mod file_revision;
 mod get_auc;
 mod parallel;
 mod samples;
+mod trace_cache;
 mod wiff;
 use std::error::Error;
 
