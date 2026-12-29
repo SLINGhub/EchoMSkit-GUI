@@ -96,6 +96,7 @@ const elements = {
 let project = null;
 let projectLoadToken = 0;
 let running = false;
+let processingPath = null;
 let runFailed = false;
 const visualizer = {
   projectPath: null,
@@ -386,29 +387,29 @@ async function runAll() {
     showToast("Resolve the project issues before running EchoMSkit.", "error");
     return;
   }
+  const current = project;
+  processingPath = current.path;
   runFailed = false;
   setRunning(true);
   addActivity("EchoMSkit run started.");
   try {
-    if (!isDesktop) {
-      await new Promise((resolve) => window.setTimeout(resolve, 900));
-      renderProject({
-        ...project,
-        outputs: {
-          acqTime: true,
-          resultsCsv: true,
-          miscData: true,
-        },
-      });
-      resetVisualizer();
+    let summary;
+    if (isDesktop) {
+      summary = await invoke("run_all", { path: current.path });
     } else {
-      const summary = await invoke("run_all", { path: project.path });
-      renderProject(summary);
-      resetVisualizer();
+      await new Promise((resolve) => window.setTimeout(resolve, 900));
+      summary = {
+        ...current,
+        outputs: { acqTime: true, resultsCsv: true, miscData: true },
+      };
     }
+    if (project?.path !== current.path) return;
+    renderProject(summary);
+    resetVisualizer();
     addActivity("EchoMSkit run completed successfully.", "success");
     showToast("EchoMSkit run complete.");
   } catch (error) {
+    if (project?.path !== current.path) return;
     runFailed = true;
     addActivity(String(error), "error");
     showToast(String(error), "error");
@@ -418,8 +419,16 @@ async function runAll() {
       addActivity(`Refresh failed: ${String(refreshError)}`, "error");
     }
   } finally {
+    processingPath = null;
     setRunning(false);
   }
+  if (project?.path !== current.path || !elements.visualizerTab.classList.contains("active")) return;
+  if (runFailed) {
+    resetVisualizer();
+    visualizerMessage("Processing failed. Check the activity log in Workflow.");
+    return;
+  }
+  await initializeVisualizer();
 }
 
 // updates the data editor status line
@@ -1730,6 +1739,12 @@ async function initializeVisualizer() {
     visualizerMessage("Select a processed dataset in Workflow first.");
     return;
   }
+  if (processingPath === project.path) {
+    resetVisualizer();
+    elements.visualizerAnalyte.textContent = "Transitions will load when processing finishes.";
+    visualizerMessage("Processing dataset...");
+    return;
+  }
   elements.visualizerDataset.textContent = project.path;
   if (!project.outputs?.miscData) {
     resetVisualizer();
@@ -1767,6 +1782,24 @@ async function initializeVisualizer() {
     visualizerMessage(String(error));
     showToast(String(error), "error");
   }
+}
+
+// recover an empty selector even if the project was opened before plots existed
+async function refreshVisualizer() {
+  if (elements.visualizerTransition.value) {
+    return renderSelectedTransition({ preserveScroll: true });
+  }
+  if (project && processingPath !== project.path && !project.outputs?.miscData) {
+    const token = visualizer.projectToken;
+    try {
+      await refreshProject();
+    } catch (error) {
+      if (token === visualizer.projectToken) visualizerMessage(String(error));
+      return;
+    }
+    if (token !== visualizer.projectToken) return;
+  }
+  await initializeVisualizer();
 }
 
 // reads requested chart dimensions from controls
@@ -3211,7 +3244,8 @@ async function registerDesktopEvents() {
     addActivity(payload.line, payload.stream === "error" ? "error" : "");
   });
   await tauri.event.listen("run-state", ({ payload }) => {
-    setRunning(payload.status === "running");
+    // run_all resolves with the new project summary after the final status event
+    if (!processingPath) setRunning(payload.status === "running");
   });
 }
 
@@ -3254,9 +3288,7 @@ async function bootstrap() {
     updateReferenceButton();
     renderSelectedTransition({ preserveScroll: true });
   });
-  elements.visualizerRefresh.addEventListener("click", () =>
-    renderSelectedTransition({ preserveScroll: true }),
-  );
+  elements.visualizerRefresh.addEventListener("click", refreshVisualizer);
   elements.visualizerCancel.addEventListener("click", cancelVisualizerRendering);
   elements.visualizerSave.addEventListener("click", () => saveBounds());
   elements.visualizerOverwriteBackup.addEventListener("click", () =>
@@ -3380,7 +3412,7 @@ async function bootstrap() {
       renderSelectedTransition({ preserveScroll: true });
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      renderSelectedTransition({ preserveScroll: true });
+      refreshVisualizer();
     } else if (event.key === "=" || event.key === "+" || event.key === "-") {
       const chart = fallbackZoomChart();
       if (!chart) return;

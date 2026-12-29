@@ -26,6 +26,8 @@ function element() {
     append() {},
     querySelector: () => element(),
     setAttribute() {},
+    removeAttribute() {},
+    remove() {},
   };
 }
 
@@ -214,6 +216,75 @@ test("a project reset invalidates an in-flight transition and its errors", async
     assert.equal(app.get("visualizer.data"), null);
     assert.equal(app.get("elements.visualizerStatus.textContent"), "Ready");
   }
+});
+
+function processingApp() {
+  const run = deferred();
+  const calls = [];
+  const ready = {
+    path: "/run", canRun: true, issues: [], setup: [],
+    outputs: { miscData: true, acqTime: true, resultsCsv: true },
+  };
+  const app = loadApp(async (cmd) => {
+    calls.push(cmd);
+    if (cmd === "run_all") return run.promise;
+    if (cmd === "refresh_project") return ready;
+    if (cmd === "visualizer_list_transitions") return ["A", "B"];
+    if (cmd === "visualizer_list_bounds_backups") return { backups: [] };
+    throw new Error(cmd);
+  });
+  app.evaluate('renderProject({ ...mockProject, path: "/run" }); showRunView();');
+  return { app, run, ready, calls };
+}
+
+test("opening Visualizer mid-run loads fresh transitions on completion without a retry", async () => {
+  for (const rerun of [false, true]) {
+    const { app, run, ready, calls } = processingApp();
+    if (rerun) app.get("renderProject")(ready);
+    const pending = app.get("runAll")();
+    app.get("showVisualizerView")();
+    await app.get("refreshVisualizer")();
+    assert.match(app.get("elements.visualizerStatus.textContent"), /Processing/);
+    assert.deepEqual(calls, ["run_all"]);
+    run.resolve(ready);
+    await pending;
+    assert.equal(app.get("visualizer.transitions.join()"), "A,B");
+    assert.equal(app.get("elements.visualizerStatus.textContent"), "2 transitions ready");
+    assert.deepEqual(calls, ["run_all", "visualizer_list_transitions", "visualizer_list_bounds_backups"]);
+  }
+});
+
+test("leaving Visualizer or switching projects during a run skips the old index", async () => {
+  for (const switchProject of [false, true]) {
+    const { app, run, ready, calls } = processingApp();
+    const pending = app.get("runAll")();
+    app.get("showVisualizerView")();
+    if (switchProject) app.get("renderProject")({ ...ready, path: "/other" });
+    else app.get("showRunView")();
+    run.resolve(ready);
+    await pending;
+    assert.deepEqual(calls, ["run_all"]);
+    assert.equal(app.get("project.path"), switchProject ? "/other" : "/run");
+    assert.equal(app.get("running"), false);
+  }
+});
+
+test("a failed run leaves a useful status and does not load older plots", async () => {
+  const { app, run, calls } = processingApp();
+  const pending = app.get("runAll")();
+  app.get("showVisualizerView")();
+  run.reject(new Error("worker failed"));
+  await pending;
+  assert.match(app.get("elements.visualizerStatus.textContent"), /failed/);
+  assert.deepEqual(calls, ["run_all", "refresh_project"]);
+});
+
+test("refresh discovers new plots when the transition list is empty", async () => {
+  const { app, calls } = processingApp();
+  app.get("showVisualizerView")();
+  await app.get("refreshVisualizer")();
+  assert.equal(app.get("visualizer.transitions.join()"), "A,B");
+  assert.deepEqual(calls, ["refresh_project", "visualizer_list_transitions", "visualizer_list_bounds_backups"]);
 });
 
 test("a slow previous project index and its errors cannot overwrite the current project", async () => {
