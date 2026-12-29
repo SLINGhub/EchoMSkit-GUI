@@ -105,6 +105,8 @@ struct Fixture {
     second_sample: bool,
     plateaus: &'static [(u32, f64)],
     partial_last_cycle: bool,
+    // fragment scan calibration (t0) and measured peak bin by cycle
+    fragment: fn(u32) -> (f64, u32),
 }
 
 impl Default for Fixture {
@@ -115,6 +117,7 @@ impl Default for Fixture {
             second_sample: false,
             plateaus: &[(4, 1000.0), (16, 1000.0)],
             partial_last_cycle: false,
+            fragment: |_| (0.0, 100_000),
         }
     }
 }
@@ -180,15 +183,20 @@ impl Fixture {
                 2
             };
             for experiment in 0..experiments {
+                let (t0, peak) = if experiment == 0 {
+                    (0.0, 0)
+                } else {
+                    (self.fragment)(cycle)
+                };
                 let bins: &[(u32, u32)] = match (lit, experiment) {
                     (false, _) => &[],
                     (true, 0) => &[(223_606, 1), (223_607, 2), (223_608, 1)],
-                    (true, _) => &[(99_999, 5), (100_000, 10), (100_001, 5)],
+                    (true, _) => &[(peak - 1, 5), (peak, 10), (peak + 1, 5)],
                 };
                 let mut header = vec![0x0a, 18, 0x09];
                 header.extend(0.001_f64.to_le_bytes());
                 header.push(0x11);
-                header.extend(0.0_f64.to_le_bytes());
+                header.extend(t0.to_le_bytes());
                 data.push(header.len() as u8);
                 data.extend(header);
 
@@ -638,6 +646,52 @@ fn xic_width_is_the_full_span_and_weights_both_profile_edges() {
         heights,
         ["15.0", "15.0", "19.999975", "19.999975", "15.0", "15.0"]
     );
+}
+
+#[test]
+fn each_scan_uses_its_own_calibration_during_a_drifting_ejection() {
+    let project = Project::new();
+    project.write_wiff(&Fixture {
+        fragment: |cycle| {
+            // alternate the calibration by ten bins in either direction
+            let shift = if cycle % 2 == 0 { 10 } else { -10 };
+            // roughly 0.002 Da per bin at m/z 100. the first profile stays
+            // inside ±0.007 Da, the second crosses both edges and returns
+            let drift = match cycle {
+                4..=9 => [-2, -1, 0, 1, 2, 0][cycle as usize - 4],
+                16..=21 => [0, -3, -6, 6, 3, 0][cycle as usize - 16],
+                _ => 0,
+            };
+            (f64::from(shift) / 10.0, (100_000 + shift + drift) as u32)
+        },
+        ..Fixture::default()
+    });
+    project.write(
+        "transitions.csv",
+        "Name,Q1,Q3,XIC Width (Da)\nFrag,500,100,0.014\nWide,500,100,0.032\n",
+    );
+    project.succeed("1");
+    project.succeed("2only");
+    let plot = fs::read(project.0.join("misc/plot_run.wiff.bin")).unwrap();
+    assert_eq!(&plot[6..11], b"Frag\0");
+    let points: Vec<_> = plot[15..]
+        .chunks_exact(16)
+        .take(30)
+        .map(|p| f64::from_le_bytes(p[8..].try_into().unwrap()))
+        .collect();
+    assert_eq!(&points[4..10], &[20.0; 6]);
+    assert_eq!(points[16], 20.0);
+    assert!((points[17] - 17.5).abs() < 0.001);
+    assert_eq!(&points[18..20], &[0.0, 0.0]);
+    assert!((points[20] - 17.5).abs() < 0.001);
+    assert_eq!(points[21], 20.0);
+
+    let areas: Vec<_> = csv::Reader::from_path(project.0.join("long.csv"))
+        .unwrap()
+        .into_records()
+        .map(|row| row.unwrap()[6].parse::<f64>().unwrap())
+        .collect();
+    assert_eq!(areas, [120.0, 75.0, 120.0, 120.0]);
 }
 
 #[test]

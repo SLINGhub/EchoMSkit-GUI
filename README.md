@@ -29,6 +29,12 @@ The transition list needs a name, Q1 and Q3 column. Columns are matched by heade
 
 `XIC Width (Da)` is the **full width**, as in SCIEX OS. A width of 0.01 extracts ±0.005 Da. For ±0.01 Da on MS1 and ±0.025 Da on MS2, enter 0.02 and 0.05 in the respective rows. A blank width defaults to 0.02. The optional `mass_tolerance` in `param.txt` is a **± tolerance** and overrides every row, so leave it unset for mixed widths.
 
+### m/z drift within a peak
+
+EchoMSkit keeps the extraction window centered on the requested m/z and uses each scan’s calibration to locate it. As the measured peak moves over retention time, the full signal counts while the profile stays inside the window. If it drifts across an edge, only the overlapping portion contributes and the reported area can drop. EchoMSkit does not automatically recenter the window on a moving peak.
+
+To check how sensitive an area is to the window width, compare the same transition at two widths with `mass_tolerance` unset. A wider window can also include nearby ions, so an increase in area alone does not establish drift.
+
 ### Sample names
 
 Put one SCIEX worklist (`.xlsx`, `.xlsm`, `.xls` or `.csv` with “worklist” in its name) in the project folder before opening or refreshing it. The GUI creates `sample_list.csv` if a sample list is missing. To choose a file elsewhere or replace an existing list, use **Edit data → Sample list → Import worklist**. Check the matched ejection count, save, then run EchoMSkit to update the CSV. Open plots pick up the names immediately.
@@ -143,9 +149,9 @@ sample, or methods with more than one period, are reported as unsupported rather
 than guessed at. For each scan, EchoMSkit rounds the target m/z to five decimal
 places as in the SCIEX comparison, converts the extraction limits to calibrated
 TOF bins and sums the measured profile. The two edge bins contribute fractionally.
-This retains isolated counts and avoids losing a whole peak when its centroid
-moves beyond a narrow window. Scan times and intensities are stored at double
-precision in new plot files. The visualizer and PDF script also read older plots.
+This retains isolated counts and any part of the profile that still overlaps
+the window when its centroid moves outside. Scan times and intensities are stored
+at double precision in new plot files. The visualizer and PDF script also read older plots.
 Rerun the calculation to replace previously centroided traces.
 
 For regular runs with at least three measured ejections and room for a
