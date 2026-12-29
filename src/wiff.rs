@@ -67,7 +67,20 @@ fn read_stream<F: Read + Seek>(
 }
 
 pub fn read_acquisition(wiff: &Path) -> Result<Acquisition, Box<dyn Error>> {
-    let mut file = cfb::open(wiff)?;
+    // cfb reads many small sectors. keep ordinary method files in memory, never spectra
+    let mut input = File::open(wiff)?;
+    let length = input.metadata()?.len();
+    if length <= 32 * 1024 * 1024 {
+        let mut bytes = Vec::with_capacity(length as usize);
+        input.read_to_end(&mut bytes)?;
+        read_acquisition_from(std::io::Cursor::new(bytes))
+    } else {
+        read_acquisition_from(BufReader::new(input))
+    }
+}
+
+fn read_acquisition_from<F: Read + Seek>(input: F) -> Result<Acquisition, Box<dyn Error>> {
+    let mut file = cfb::CompoundFile::open(input)?;
     if file.exists("/SampleSubtree/Sample2") {
         return Err("files with more than one sample are not supported yet".into());
     }
@@ -241,42 +254,35 @@ fn decode_bins(
     mut emit: impl FnMut(u32, u32),
 ) -> Result<(), &'static str> {
     const TRUNCATED: &str = "scan data ended unexpectedly";
-    // little endian operand following an op byte
-    fn operand(stream: &[u8], at: &mut usize, len: usize) -> Result<u32, &'static str> {
-        let bytes = stream.get(*at + 1..*at + 1 + len).ok_or(TRUNCATED)?;
-        *at += 1 + len;
-        Ok(bytes
-            .iter()
-            .rev()
-            .fold(0, |value, &byte| (value << 8) | u32::from(byte)))
+    fn operand<const N: usize>(stream: &[u8], at: &mut usize) -> Result<[u8; N], &'static str> {
+        let bytes = le(stream, *at).ok_or(TRUNCATED)?;
+        *at += N;
+        Ok(bytes)
     }
 
     let mut bin = start;
     let mut at = 0;
     loop {
         let op = *stream.get(at).ok_or(TRUNCATED)?;
-        let (value, skip) = match op {
-            0x00..=0x7b => {
-                at += 1;
-                (u32::from(op), 1)
-            }
-            0x7c => (operand(stream, &mut at, 1)?, 1),
-            0x7d => (operand(stream, &mut at, 2)?, 1),
-            0x7e => (operand(stream, &mut at, 4)?, 1),
-            0x80..=0xfb => {
-                at += 1;
-                (0, u32::from(op - 0x80))
-            }
-            0xfc => (0, operand(stream, &mut at, 1)?),
-            0xfd => (0, operand(stream, &mut at, 2)?),
-            0xfe => (0, operand(stream, &mut at, 4)?),
+        at += 1;
+        let value = match op {
+            0x00..=0x7b => u32::from(op),
+            0x7c | 0xfc => u32::from(operand::<1>(stream, &mut at)?[0]),
+            0x7d | 0xfd => u32::from(u16::from_le_bytes(operand(stream, &mut at)?)),
+            0x7e | 0xfe => u32::from_le_bytes(operand(stream, &mut at)?),
+            0x80..=0xfb => u32::from(op - 0x80),
             0xff => return Ok(()),
             0x7f => return Err("scan data uses an unknown encoding"),
         };
-        if value > 0 {
-            emit(bin, value);
-        }
-        bin = bin.checked_add(skip).ok_or("scan data is out of range")?;
+        let step = if op >= 0x80 {
+            value
+        } else {
+            if value > 0 {
+                emit(bin, value);
+            }
+            1
+        };
+        bin = bin.checked_add(step).ok_or("scan data is out of range")?;
     }
 }
 
@@ -291,14 +297,15 @@ struct Window {
 counts in full, the bin just outside either edge contributes in proportion
 to the fraction covered. a single ion still counts */
 fn sum_profile(stream: &[u8], start: u32, windows: &mut [Window]) -> Result<(), &'static str> {
-    // bins arrive in order, so windows entirely to the left are finished
-    let mut first = 0;
-    decode_bins(stream, start, |bin, value| {
-        let bin = f64::from(bin);
-        while first < windows.len() && windows[first].hi <= bin - 1.0 {
-            first += 1;
-        }
-        for window in &mut windows[first..] {
+    // a fractional edge can include the bin just outside the window
+    // u64::MAX is past every possible u32 bin, including an empty target list
+    fn next_bin(windows: &[Window]) -> u64 {
+        windows.first().map_or(u64::MAX, |w| w.lo.floor() as u64)
+    }
+
+    #[cold]
+    fn accumulate(windows: &mut [Window], bin: f64, value: u32) {
+        for window in windows {
             if window.lo >= bin + 1.0 {
                 break;
             }
@@ -307,6 +314,22 @@ fn sum_profile(stream: &[u8], start: u32, windows: &mut [Window]) -> Result<(), 
                 window.sum += f64::from(value) * (1.0 - distance.max(0.0));
             }
         }
+    }
+
+    let mut first = 0;
+    let mut next = next_bin(windows);
+    decode_bins(stream, start, |bin, value| {
+        if u64::from(bin) < next {
+            return;
+        }
+        let bin = f64::from(bin);
+        if windows[first].hi <= bin - 1.0 {
+            while first < windows.len() && windows[first].hi <= bin - 1.0 {
+                first += 1;
+            }
+            next = next_bin(&windows[first..]);
+        }
+        accumulate(&mut windows[first..], bin, value);
     })
 }
 
@@ -468,6 +491,56 @@ mod tests {
             }];
             sum_profile(&stream, 10, &mut windows).unwrap();
             assert_eq!(windows[0].sum, expected);
+        }
+    }
+
+    #[test]
+    fn skipping_bins_preserves_every_fractional_edge() {
+        let stream = [8, 0x82, 13, 27, 0x84, 0x7d, 0x57, 0x03, 0x82, 7, 0xff];
+        for start in [0, 1, 1_000_000, u32::MAX - 100] {
+            let mut windows = Vec::new();
+            for offset in -3..18 {
+                let edge = f64::from(start) + f64::from(offset);
+                for lo in [edge.next_down(), edge, edge.next_up(), edge + 0.25] {
+                    for width in [0.0, 0.75, 3.5, 8.0] {
+                        windows.push(Window {
+                            lo,
+                            hi: lo + width,
+                            target: 0,
+                            sum: 0.0,
+                        });
+                    }
+                }
+            }
+            sum_profile(&stream, start, &mut windows).unwrap();
+            for w in windows {
+                let mut expected = 0.0;
+                decode_bins(&stream, start, |bin, value| {
+                    let pos = f64::from(bin);
+                    let distance = (w.lo - pos).max(pos - w.hi);
+                    if distance < 1.0 {
+                        expected += f64::from(value) * (1.0 - distance.max(0.0));
+                    }
+                })
+                .unwrap();
+                assert_eq!(w.sum.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn validates_the_entire_scan_even_beyond_the_last_window() {
+        for bad in [&[0x7f][..], &[0xfd, 0], &[0xfe, 255, 255, 255, 255], &[]] {
+            let mut stream = vec![1, 5, 0x86, 3];
+            stream.extend_from_slice(bad);
+            let mut window = [Window {
+                lo: 1.0,
+                hi: 1.0,
+                target: 0,
+                sum: 0.0,
+            }];
+            assert!(sum_profile(&stream, 0, &mut window).is_err());
+            assert!(sum_profile(&stream, 0, &mut []).is_err());
         }
     }
 
