@@ -27,7 +27,7 @@ mass_tolerance = 0.03  # optional, ± Da, applied to every transition
 
 The transition list needs a name, Q1 and Q3 column. Columns are matched by header, so SCIEX style sheets (`Name`, `Precursor (Q1) Mass (Da)`, `Fragment (Q3) Mass (Da)`, `XIC Width (Da)`) and plain `Name,Q1,Q3` lists both work. A blank Q3 traces the precursor in the TOF MS scan; otherwise the Q3 mass is extracted from the TOF MS/MS experiment whose precursor is within 0.5 Da of Q1.
 
-Each chromatogram sums the signal within a mass tolerance of the target. Without `mass_tolerance` in `param.txt`, each transition uses half its `XIC Width` as the tolerance (SCIEX sheets give the full width), or ± 0.01 Da when it has none. Setting `mass_tolerance` applies one tolerance to every transition, like RFkit, which is the quickest way to loosen or tighten the extraction for the whole list.
+`XIC Width (Da)` is the **full width**, as in SCIEX OS. A width of 0.01 extracts ±0.005 Da. For ±0.01 Da on MS1 and ±0.025 Da on MS2, enter 0.02 and 0.05 in the respective rows. A blank width defaults to 0.02. The optional `mass_tolerance` in `param.txt` is a **± tolerance** and overrides every row, so leave it unset for mixed widths.
 
 The sample list has `File`, `Index` and `Sample_ID` columns. `Index` is the ejection number within an acquisition, and a blank `File` applies the row to every acquisition.
 
@@ -128,6 +128,10 @@ reported. A blank first or last well, uneven spacing or too many blanks leave
 the windows numbered instead of labelled with wells, and a well count that
 matches despite uneven spacing is flagged so the labels can be checked. Files holding more than one
 sample, or methods with more than one period, are reported as unsupported rather
-than guessed at. Centroiding follows the vendor peak list closely: on the
-reference dataset the extracted ion totals have a median difference of 0.3% from
-SCIEX's own centroided export.
+than guessed at. For each scan, EchoMSkit rounds the target m/z to five decimal
+places as in the SCIEX comparison, converts the extraction limits to calibrated
+TOF bins and sums the measured profile. The two edge bins contribute fractionally.
+This retains isolated counts and avoids losing a whole peak when its centroid
+moves beyond a narrow window. Scan times and intensities are stored at double
+precision in new plot files. The visualizer and PDF script also read older plots.
+Rerun the calculation to replace previously centroided traces.

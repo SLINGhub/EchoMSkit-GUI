@@ -108,8 +108,8 @@ struct ProjectSummary {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VisualizerPoint {
-    rt: f32,
-    intensity: f32,
+    rt: f64,
+    intensity: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -119,11 +119,11 @@ struct VisualizerWindow {
     sample_id: Option<String>,
     start_index: usize,
     end_index: usize,
-    rt_start: f32,
-    rt_end: f32,
-    apex_rt: f32,
-    height: f32,
-    area: f32,
+    rt_start: f64,
+    rt_end: f64,
+    apex_rt: f64,
+    height: f64,
+    area: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -142,9 +142,9 @@ struct VisualizerTransitionData {
     samples: Vec<VisualizerSample>,
     sample_count: usize,
     well_count: usize,
-    global_rt_min: f32,
-    global_rt_max: f32,
-    global_intensity_max: f32,
+    global_rt_min: f64,
+    global_rt_max: f64,
+    global_intensity_max: f64,
 }
 
 #[derive(Deserialize)]
@@ -152,8 +152,8 @@ struct VisualizerTransitionData {
 struct BoundEdit {
     sample_id: String,
     well_label: String,
-    rt_start: f32,
-    rt_end: f32,
+    rt_start: f64,
+    rt_end: f64,
 }
 
 #[derive(Serialize)]
@@ -197,11 +197,30 @@ struct RunStatus {
 struct BinReader<'a> {
     data: &'a [u8],
     pos: usize,
+    value_bytes: usize,
 }
 
 impl<'a> BinReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            value_bytes: 4,
+        }
+    }
+
+    // older plots start with the transition count and store f32 pairs
+    fn header(&mut self) -> Result<u16, String> {
+        let count = self.u16()?;
+        if count != 0 {
+            return Ok(count);
+        }
+        let version = self.u16()?;
+        if version != 2 {
+            return Err(format!("unsupported plot version {version}"));
+        }
+        self.value_bytes = 8;
+        self.u16()
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
@@ -221,28 +240,26 @@ impl<'a> BinReader<'a> {
         self.take(len).map(|_| ())
     }
 
-    fn u16(&mut self) -> Result<u16, String> {
-        let bytes: [u8; 2] = self
-            .take(2)?
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?
             .try_into()
-            .map_err(|_| "the visualizer data file is malformed".to_string())?;
-        Ok(u16::from_le_bytes(bytes))
+            .map_err(|_| "the visualizer data file is malformed".to_string())
+    }
+
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        let bytes: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| "the visualizer data file is malformed".to_string())?;
-        Ok(u32::from_le_bytes(bytes))
+        Ok(u32::from_le_bytes(self.bytes()?))
     }
 
-    fn f32(&mut self) -> Result<f32, String> {
-        let bytes: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| "the visualizer data file is malformed".to_string())?;
-        Ok(f32::from_le_bytes(bytes))
+    fn number(&mut self) -> Result<f64, String> {
+        Ok(if self.value_bytes == 4 {
+            f64::from(f32::from_le_bytes(self.bytes()?))
+        } else {
+            f64::from_le_bytes(self.bytes()?)
+        })
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -1186,7 +1203,7 @@ fn skip_transition(reader: &mut BinReader<'_>) -> Result<(), String> {
     let point_count = reader.u32()? as usize;
     reader.skip(
         point_count
-            .checked_mul(8)
+            .checked_mul(2 * reader.value_bytes)
             .ok_or_else(|| "the visualizer data file is too large".to_string())?,
     )?;
     skip_windows(reader)
@@ -1196,7 +1213,7 @@ fn skip_transition(reader: &mut BinReader<'_>) -> Result<(), String> {
 fn transition_names(path: &Path) -> Result<Vec<String>, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     let mut reader = BinReader::new(&bytes);
-    let transition_count = reader.u16()?;
+    let transition_count = reader.header()?;
     let mut names = Vec::with_capacity(usize::from(transition_count));
     for _ in 0..transition_count {
         let name = reader.string()?;
@@ -1219,8 +1236,8 @@ fn parse_window(
     let rt_start = points[start].rt;
     let rt_end = points[end].rt;
     let mut apex_rt = rt_start;
-    let mut height = 0.0_f32;
-    let mut area = 0.0_f32;
+    let mut height = 0.0_f64;
+    let mut area = 0.0_f64;
     for point in &points[start..=end] {
         if point.intensity >= height {
             height = point.intensity;
@@ -1250,7 +1267,7 @@ fn parse_selected_transition(
 ) -> Result<Option<VisualizerSample>, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     let mut reader = BinReader::new(&bytes);
-    let transition_count = reader.u16()?;
+    let transition_count = reader.header()?;
     for _ in 0..transition_count {
         let name = reader.string()?;
         if name != transition {
@@ -1259,10 +1276,11 @@ fn parse_selected_transition(
         }
 
         let point_count = reader.u32()? as usize;
-        let mut points = Vec::with_capacity(point_count.min(bytes.len() / 8));
+        let mut points =
+            Vec::with_capacity(point_count.min(bytes.len() / (2 * reader.value_bytes)));
         for _ in 0..point_count {
-            let rt = reader.f32()?;
-            let intensity = reader.f32()?;
+            let rt = reader.number()?;
+            let intensity = reader.number()?;
             if !rt.is_finite() || !intensity.is_finite() {
                 return Err(format!("{name} has a non-finite scan value"));
             }
@@ -1437,9 +1455,9 @@ fn visualizer_transition(
     let project = PathBuf::from(project_path);
     let mut samples = Vec::new();
     let mut well_count = 0;
-    let mut global_rt_min = f32::INFINITY;
-    let mut global_rt_max = f32::NEG_INFINITY;
-    let mut global_intensity_max = 0.0_f32;
+    let mut global_rt_min = f64::INFINITY;
+    let mut global_rt_max = f64::NEG_INFINITY;
+    let mut global_intensity_max = 0.0_f64;
     let mut transition_seen = false;
     let sample_ids = sample_ids(&project);
 
@@ -2305,6 +2323,36 @@ mod tests {
     }
 
     #[test]
+    fn versioned_plots_preserve_late_scan_precision_when_skipping_transitions() {
+        let project = TestProject::new("plot_precision");
+        let path = project.0.join("plot_run.wiff.bin");
+        let mut bytes = vec![0, 0, 2, 0, 2, 0];
+        for name in ["A", "B"] {
+            bytes.extend(name.as_bytes());
+            bytes.push(0);
+            bytes.extend(2_u32.to_le_bytes());
+            for rt in [100.000001_f64, 100.000002] {
+                bytes.extend(rt.to_le_bytes());
+                bytes.extend(1_000_000.125_f64.to_le_bytes());
+            }
+            bytes.extend(1_u16.to_le_bytes());
+            bytes.extend(b"1 L1\0");
+            bytes.extend(1_u32.to_le_bytes());
+            bytes.extend(2_u32.to_le_bytes());
+        }
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(transition_names(&path).unwrap(), ["A", "B"]);
+        let sample = parse_selected_transition(&path, "B", &SampleIds::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sample.points[1].rt, 100.000002);
+        assert!((sample.wells[0].area - 60.0000075).abs() < 1e-6);
+        bytes[2] = 3;
+        fs::write(&path, bytes).unwrap();
+        assert!(transition_names(&path).is_err());
+    }
+
+    #[test]
     fn visualizer_keeps_blank_and_single_scan_windows_in_acquisition_order() {
         let project = TestProject::new("zero_windows");
         let misc = project.0.join("misc");
@@ -2393,7 +2441,7 @@ mod tests {
         for bad in [
             edit("run.wiff", "9 B2", 0.1, 0.2),
             edit("missing.wiff", "1 B2", 0.1, 0.2),
-            edit("run.wiff", "1 B2:Marker", f32::NAN, 0.2),
+            edit("run.wiff", "1 B2:Marker", f64::NAN, 0.2),
         ] {
             assert!(save_bounds_to_acq_time(&project.0, &[bad]).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);

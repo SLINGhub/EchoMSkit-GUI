@@ -41,6 +41,14 @@ plot_colors_alpha50 <- paste0(plot_colors, "80")
     endian = "little"
   )
 
+  value_bytes <- 4L
+  if (n_compounds == 0L) {
+    version <- readBin(plot_connection, integer(), size = 2, endian = "little")
+    if (version != 2L) stop("Unsupported plot version ", version)
+    value_bytes <- 8L
+    n_compounds <- readBin(plot_connection, integer(), size = 2, signed = FALSE, endian = "little")
+  }
+
   for (compound_index in seq_len(n_compounds)) {
     color_index <- ((compound_index - 1) %% length(plot_colors_alpha50)) + 1
 
@@ -55,7 +63,7 @@ plot_colors_alpha50 <- paste0(plot_colors, "80")
       readBin(
         plot_connection,
         numeric(),
-        size = 4,
+        size = value_bytes,
         n = xic_length * 2,
         endian = "little"
       ),

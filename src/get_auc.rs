@@ -65,7 +65,8 @@ fn parse_auc(
     let xics = extract_xics(&wiff, &acquisition, &targets)?;
 
     // build the whole plot first so a failure never leaves a partial file behind
-    let mut bufp = Vec::new();
+    // a zero count marks a versioned plot. v2 stores time and intensity as f64
+    let mut bufp = vec![0, 0, 2, 0];
     bufp.write_all(&u16::try_from(t_list.len())?.to_le_bytes())?;
     let rows = t_list
         .iter()
@@ -113,9 +114,9 @@ fn target(trans: &QQ, acquisition: &Acquisition) -> Result<Target, String> {
 edge that falls between scans takes in the whole ramp on both sides instead of
 whichever scan happens to be nearer. bounds saved from the visualizer sit on
 scan times but are written to 3 decimals, SNAP keeps them on the same scan */
-const SNAP: f32 = 0.001;
+const SNAP: f64 = 0.001;
 
-fn window_points(xic: &[(f32, f32)], beg: f32, end: f32) -> (usize, usize) {
+fn window_points(xic: &[(f64, f64)], beg: f64, end: f64) -> (usize, usize) {
     let first = xic
         .partition_point(|point| point.0 <= beg + SNAP)
         .saturating_sub(1);
@@ -128,7 +129,7 @@ fn window_points(xic: &[(f32, f32)], beg: f32, end: f32) -> (usize, usize) {
 fn print_plot(
     bufp: &mut impl Write,
     trans: &QQ,
-    rt_i_l: &[(f32, f32)],
+    rt_i_l: &[(f64, f64)],
     windows: &[(String, f32, f32)],
 ) -> Result<Vec<RowDat>, Box<dyn Error>> {
     if rt_i_l.is_empty() {
@@ -147,29 +148,28 @@ fn print_plot(
         .map(|(lab, beg, end)| {
             bufp.write_all(lab.as_bytes())?;
             bufp.write_all(b"\0")?;
-            let (pos0, last) = window_points(rt_i_l, *beg, *end);
+            let (pos0, last) = window_points(rt_i_l, f64::from(*beg), f64::from(*end));
             let pos1 = last + 1;
             bufp.write_all(&u32::try_from(pos0 + 1)?.to_le_bytes())?;
             bufp.write_all(&u32::try_from(pos1)?.to_le_bytes())?;
             // minutes to seconds, halved for the trapezoids
             let auc = rt_i_l[pos0..pos1]
                 .windows(2)
-                .map(|x| (x[0].1 + x[1].1) * (x[1].0 - x[0].0))
-                .sum::<f32>()
-                * 30.;
-            let (rt, height): (f32, f32) = rt_i_l[pos0..pos1]
+                .map(|x| (x[0].1 + x[1].1) * (x[1].0 - x[0].0) * 30.0)
+                .sum();
+            let (rt, height): (f64, f64) = rt_i_l[pos0..pos1]
                 .iter()
                 .max_by(|x, y| x.1.total_cmp(&y.1))
-                .map_or((*beg, 0.), |x| *x);
+                .map_or((f64::from(*beg), 0.), |x| *x);
             Ok(RowDat { auc, height, rt })
         })
         .collect()
 }
 
 struct RowDat {
-    auc: f32,
-    height: f32,
-    rt: f32,
+    auc: f64,
+    height: f64,
+    rt: f64,
 }
 
 struct QQ {

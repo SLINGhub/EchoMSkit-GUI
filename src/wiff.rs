@@ -16,12 +16,6 @@ const STREAM_HEADER: usize = 32;
 const INDEX_ENTRY: usize = 54;
 const SCAN_FILE_HEADER: u64 = 20;
 const SCAN_BLOCK_MAGIC: u32 = 0x1111_1111;
-/* centroiding: nonzero bins at most CLUSTER_GAP apart form a run, runs split
-where the 3 point smoothed profile dips below VALLEY of the smaller peak on
-either side, and single bin peaks (lone ion counts) are dropped. tuned on the
-sample data, xic totals land within a few percent of the vendor peak list */
-const CLUSTER_GAP: u32 = 4;
-const VALLEY: f64 = 0.8;
 
 pub struct Experiment {
     // 0 for scan types EchoMSkit does not extract from
@@ -32,7 +26,7 @@ pub struct Experiment {
 pub struct ScanEntry {
     offset: u64,
     size: u32,
-    pub time: f32,
+    pub time: f64,
     pub tic: f64,
 }
 
@@ -43,7 +37,7 @@ pub struct Acquisition {
 }
 
 // (time in minutes, intensity) per scan of the target's experiment
-pub type Xic = Vec<(f32, f32)>;
+pub type Xic = Vec<(f64, f64)>;
 
 pub struct Target {
     pub experiment: usize,
@@ -107,12 +101,15 @@ pub fn read_acquisition(wiff: &Path) -> Result<Acquisition, Box<dyn Error>> {
         .map(|entry| ScanEntry {
             offset: u64::from(u32::from_le_bytes(le(entry, 0).unwrap())),
             size: u32::from_le_bytes(le(entry, 4).unwrap()),
-            time: (f64::from_le_bytes(le(entry, 8).unwrap()) / 60_000.0) as f32,
+            time: f64::from_le_bytes(le(entry, 8).unwrap()) / 60_000.0,
             tic: f64::from_le_bytes(le(entry, 18).unwrap()),
         })
         .collect::<Vec<_>>();
     if scans.is_empty() {
         return Err("the acquisition contains no scans".into());
+    }
+    if scans.iter().any(|scan| !scan.time.is_finite()) {
+        return Err("the acquisition contains an invalid scan time".into());
     }
     if scans.windows(2).any(|pair| pair[1].time < pair[0].time) {
         return Err("scan times are not in acquisition order".into());
@@ -181,6 +178,9 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     for shift in (0..64).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte < 0x80 {
             return Some(value);
@@ -205,8 +205,9 @@ fn parse_calibration(bytes: &[u8]) -> Option<Calibration> {
                 5 => 4,
                 _ => return None,
             };
-            visit(key >> 3, bytes.get(at..at + len)?);
-            at += len;
+            let end = at.checked_add(len)?;
+            visit(key >> 3, bytes.get(at..end)?);
+            at = end;
         }
         Some(())
     }
@@ -279,72 +280,61 @@ fn decode_bins(
     }
 }
 
-// reports (summed intensity, intensity weighted bin) for each peak in a run
-fn centroids(run: &[(u32, u32)], profile: &mut Vec<(f64, f64)>, mut emit: impl FnMut(f64, f64)) {
-    let n = run.len();
-    if n < 2 {
-        return;
-    }
-    let value = |at: usize| f64::from(run[at].1);
-    // smoothed intensity and the highest smoothed value from here to the end
-    profile.clear();
-    profile.extend((0..n).map(|at| {
-        let smoothed = (value(at.saturating_sub(1)) + value(at) + value((at + 1).min(n - 1))) / 3.0;
-        (smoothed, smoothed)
-    }));
-    for at in (0..n - 1).rev() {
-        profile[at].1 = profile[at].1.max(profile[at + 1].1);
-    }
-
-    let mut lo = 0;
-    let mut left_max = 0.0_f64;
-    for at in 0..n {
-        let (smoothed, right_max) = profile[at];
-        left_max = left_max.max(smoothed);
-        let valley = at > 0
-            && at + 1 < n
-            && smoothed < profile[at - 1].0
-            && smoothed <= profile[at + 1].0
-            && smoothed < VALLEY * left_max.min(right_max);
-        if !valley && at + 1 < n {
-            continue;
-        }
-        if at > lo {
-            let (weight, weighted_bin) =
-                run[lo..=at]
-                    .iter()
-                    .fold((0.0, 0.0), |(weight, weighted), &(bin, value)| {
-                        let value = f64::from(value);
-                        (weight + value, weighted + f64::from(bin) * value)
-                    });
-            emit(weight, weighted_bin);
-        }
-        lo = at + 1;
-        left_max = 0.0;
-    }
-}
-
 struct Window {
     lo: f64,
     hi: f64,
     target: usize,
+    sum: f64,
 }
 
-/* sums centroid intensities inside each target window for every scan of the
-targeted experiments. scans are read in file order with one reusable buffer,
-and experiments without targets are skipped without decoding */
+/* the xic is a sum of the measured profile. a bin inside the mass window
+counts in full, the bin just outside either edge contributes in proportion
+to the fraction covered. a single ion still counts */
+fn sum_profile(stream: &[u8], start: u32, windows: &mut [Window]) -> Result<(), &'static str> {
+    // bins arrive in order, so windows entirely to the left are finished
+    let mut first = 0;
+    decode_bins(stream, start, |bin, value| {
+        let bin = f64::from(bin);
+        while first < windows.len() && windows[first].hi <= bin - 1.0 {
+            first += 1;
+        }
+        for window in &mut windows[first..] {
+            if window.lo >= bin + 1.0 {
+                break;
+            }
+            let distance = (window.lo - bin).max(bin - window.hi);
+            if distance < 1.0 {
+                window.sum += f64::from(value) * (1.0 - distance.max(0.0));
+            }
+        }
+    })
+}
+
+// calibrate each scan separately and skip experiments without targets
 pub fn extract_xics(
     wiff: &Path,
     acquisition: &Acquisition,
     targets: &[Target],
 ) -> Result<Vec<Xic>, Box<dyn Error>> {
     let experiments = acquisition.experiments.len();
-    let mut by_experiment: Vec<Vec<usize>> = vec![Vec::new(); experiments];
+    let mut by_experiment = vec![Vec::new(); experiments];
     for (index, target) in targets.iter().enumerate() {
-        by_experiment[target.experiment].push(index);
+        // sciex extraction uses the target mass to five decimal places
+        let mz = (target.mz * 100_000.0).round() / 100_000.0;
+        let lo = (mz - target.half_width).max(0.0).sqrt();
+        let hi = (mz + target.half_width).sqrt();
+        if !hi.is_finite() || mz <= 0.0 {
+            return Err(format!("invalid extraction range for m/z {}", target.mz).into());
+        }
+        by_experiment[target.experiment].push((index, lo, hi));
+    }
+    for group in &mut by_experiment {
+        group.sort_unstable_by(|left, right| left.1.total_cmp(&right.1));
     }
     let cycles = acquisition.scans.len().div_ceil(experiments);
-    let mut xics = vec![Vec::with_capacity(cycles); targets.len()];
+    let mut xics = (0..targets.len())
+        .map(|_| Vec::with_capacity(cycles))
+        .collect::<Vec<_>>();
 
     let scan = File::open(scan_path(wiff)).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
@@ -367,9 +357,6 @@ pub fn extract_xics(
     let mut cursor = data_start;
     let mut record = Vec::new();
     let mut windows = Vec::new();
-    let mut sums = Vec::new();
-    let mut run = Vec::new();
-    let mut profile = Vec::new();
     for (scan_index, scan) in acquisition.scans.iter().enumerate() {
         let marker = data_start + scan.offset;
         let header_len = marker
@@ -388,7 +375,7 @@ pub fn extract_xics(
         let (header, data) = record.split_at(header_len as usize);
         let mut at = 0;
         let calibration = varint(header, &mut at)
-            .filter(|&len| at as u64 + len == header_len)
+            .filter(|&len| len == header_len - at as u64)
             .and_then(|_| parse_calibration(&header[at..]))
             .ok_or("scan header is malformed")?;
         if data.get(..4) != Some(&[0xff; 4]) {
@@ -397,52 +384,19 @@ pub fn extract_xics(
         let start = u32::from_le_bytes(le(data, 4).ok_or("scan record is truncated")?);
 
         // sqrt(mz) = a * ((bin - 0.75 * start) / 10 - t0)
-        let bin_of =
-            |mz: f64| 0.75 * f64::from(start) + 10.0 * (mz.sqrt() / calibration.a + calibration.t0);
-        windows.clear();
-        windows.extend(wanted.iter().map(|&target| {
-            let Target { mz, half_width, .. } = targets[target];
-            Window {
-                lo: bin_of(mz - half_width),
-                hi: bin_of(mz + half_width),
-                target,
-            }
-        }));
-        windows.sort_unstable_by(|left, right| left.lo.total_cmp(&right.lo));
-        let max_span = windows
-            .iter()
-            .map(|window| window.hi - window.lo)
-            .fold(0.0, f64::max);
-        sums.clear();
-        sums.resize(windows.len(), 0.0_f64);
-
-        let mut add_cluster = |weight: f64, weighted_bin: f64| {
-            let centroid = weighted_bin / weight;
-            let end = windows.partition_point(|window| window.lo <= centroid);
-            for (window, sum) in windows[..end].iter().zip(&mut sums[..end]).rev() {
-                if window.lo < centroid - max_span {
-                    break;
-                }
-                if centroid <= window.hi {
-                    *sum += weight;
-                }
-            }
+        let bin_of = |sqrt_mz: f64| {
+            0.75 * f64::from(start) + 10.0 * (sqrt_mz / calibration.a + calibration.t0)
         };
-        run.clear();
-        decode_bins(&data[8..], start, |bin, value| {
-            if run
-                .last()
-                .is_some_and(|&(last, _)| bin - last > CLUSTER_GAP)
-            {
-                centroids(&run, &mut profile, &mut add_cluster);
-                run.clear();
-            }
-            run.push((bin, value));
-        })?;
-        centroids(&run, &mut profile, &mut add_cluster);
-
-        for (window, sum) in windows.iter().zip(&sums) {
-            xics[window.target].push((scan.time, *sum as f32));
+        windows.clear();
+        windows.extend(wanted.iter().map(|&(target, lo, hi)| Window {
+            lo: bin_of(lo),
+            hi: bin_of(hi),
+            target,
+            sum: 0.0,
+        }));
+        sum_profile(&data[8..], start, &mut windows)?;
+        for window in &windows {
+            xics[window.target].push((scan.time, window.sum));
         }
     }
     Ok(xics)
@@ -476,31 +430,45 @@ mod tests {
     }
 
     #[test]
-    fn runs_split_at_valleys_and_drop_lone_bins() {
-        let mut peaks = Vec::new();
-        let mut profile = Vec::new();
-        let run = [
-            (10, 10),
-            (11, 100),
-            (12, 10),
-            (13, 2),
-            (14, 20),
-            (15, 60),
-            (16, 20),
+    fn profile_sums_include_partial_edges_singletons_and_overlapping_targets() {
+        let window = |lo, hi| Window {
+            lo,
+            hi,
+            target: 0,
+            sum: 0.0,
+        };
+        let mut windows = [
+            window(9.0, 16.0),
+            window(10.25, 11.5),
+            window(10.5, 10.75),
+            window(11.0, 12.0),
+            window(11.0, 12.0),
+            window(13.0, 14.0),
+            window(15.0, 15.5),
         ];
-        centroids(&run, &mut profile, |weight, weighted| {
-            peaks.push((weight, weighted / weight))
-        });
-        assert_eq!(peaks.len(), 2);
-        assert_eq!(peaks[0], (122.0, (100.0 + 1100.0 + 120.0 + 26.0) / 122.0));
-        assert_eq!(peaks[1].0, 100.0);
-        // a shallow dip stays one peak, a lone bin is noise
-        let mut weights = Vec::new();
-        centroids(&[(1, 50), (2, 45), (3, 50)], &mut profile, |weight, _| {
-            weights.push(weight)
-        });
-        centroids(&[(9, 50)], &mut profile, |weight, _| weights.push(weight));
-        assert_eq!(weights, [145.0]);
+        // bins 10, 11, 12 and an isolated ion at 15
+        sum_profile(&[4, 20, 8, 0x82, 1, 0xff], 10, &mut windows).unwrap();
+        assert_eq!(
+            windows.map(|w| w.sum),
+            [33.0, 27.0, 17.0, 28.0, 28.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn a_shifting_profile_keeps_the_signal_inside_the_window() {
+        for (stream, expected) in [
+            ([10, 20, 40, 30, 0xff], 60.0),
+            ([5, 10, 20, 90, 0xff], 30.0),
+        ] {
+            let mut windows = [Window {
+                lo: 11.0,
+                hi: 12.0,
+                target: 0,
+                sum: 0.0,
+            }];
+            sum_profile(&stream, 10, &mut windows).unwrap();
+            assert_eq!(windows[0].sum, expected);
+        }
     }
 
     #[test]

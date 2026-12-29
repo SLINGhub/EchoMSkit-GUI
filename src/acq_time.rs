@@ -90,7 +90,7 @@ fn detect(acquisition: &Acquisition, param_t: &Param) -> (Vec<(f32, f32)>, Vec<u
         .scans
         .chunks(acquisition.experiments.len())
         .map(|cycle| {
-            let time = (cycle[0].time + cycle[cycle.len() - 1].time) / 2.0;
+            let time = (cycle[0].time as f32 + cycle[cycle.len() - 1].time as f32) / 2.0;
             let tic = cycle.iter().map(|scan| scan.tic).sum::<f64>() / cycle.len() as f64;
             (time, tic)
         })

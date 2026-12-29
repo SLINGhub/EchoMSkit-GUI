@@ -278,9 +278,11 @@ fn detected_windows_feed_area_calculation() {
     assert_eq!(long.lines().count(), 5);
 
     let plot = fs::read(project.0.join("misc/plot_run.wiff.bin")).unwrap();
-    assert_eq!(&plot[..2], &2_u16.to_le_bytes());
-    assert_eq!(&plot[2..7], b"Frag\0");
-    assert_eq!(&plot[7..11], &30_u32.to_le_bytes());
+    assert_eq!(&plot[..6], &[0, 0, 2, 0, 2, 0]);
+    assert_eq!(&plot[6..11], b"Frag\0");
+    assert_eq!(&plot[11..15], &30_u32.to_le_bytes());
+    let rt = f64::from_le_bytes(plot[15..23].try_into().unwrap());
+    assert_eq!(rt, 100.0 / 60_000.0);
 }
 
 #[test]
@@ -541,6 +543,25 @@ fn blank_ejections_are_placed_from_the_spacing() {
     );
     assert!(stdout.contains("unevenly spaced"), "{stdout}");
     assert!(acquisition.contains("\n4 A4,"), "{acquisition}");
+}
+
+#[test]
+fn xic_width_is_the_full_span_and_weights_both_profile_edges() {
+    let project = Project::with_run();
+    project.write(
+        "transitions.csv",
+        "Name,Q1,Q3,XIC  Width (Da)\nNarrow,500,100,0.002\nWide,500,100,0.004\nOffset,500,100.000004,0.002\n",
+    );
+    project.succeed("1");
+    project.succeed("2only");
+    // at m/z 100 each bin is about 0.002 Da. half of each side bin gives 15, not 20
+    let long = project.read("long.csv");
+    let heights: Vec<_> = long
+        .lines()
+        .skip(1)
+        .map(|line| line.rsplit(',').next().unwrap())
+        .collect();
+    assert_eq!(heights, ["15.0", "15.0", "20.0", "20.0", "15.0", "15.0"]);
 }
 
 #[test]
