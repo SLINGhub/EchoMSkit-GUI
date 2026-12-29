@@ -69,6 +69,10 @@ pub fn data_files() -> Result<Vec<String>, Box<dyn Error>> {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        // macOS writes AppleDouble metadata beside acquisitions on external drives
+        if name.starts_with("._") {
+            continue;
+        }
         match path.extension().and_then(|extension| extension.to_str()) {
             Some(extension) if extension.eq_ignore_ascii_case("wiff") && path.is_file() => {
                 if !scan_path(&path).is_file() {

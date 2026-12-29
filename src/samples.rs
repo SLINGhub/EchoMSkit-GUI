@@ -51,6 +51,7 @@ pub fn find_sample_list(project: &Path) -> Option<PathBuf> {
                 .to_string_lossy()
                 .to_ascii_lowercase();
             name.ends_with(".csv")
+                && !name.starts_with("._")
                 && !name.starts_with("~$")
                 && name.contains("sample")
                 && name.contains("list")

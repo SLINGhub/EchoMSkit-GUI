@@ -112,7 +112,7 @@ fn root_files(project: &Path) -> Vec<(PathBuf, String)> {
         .filter(|path| path.is_file())
         .filter_map(|path| {
             let name = path.file_name()?.to_str()?.to_string();
-            Some((path, name))
+            (!name.starts_with("._")).then_some((path, name))
         })
         .collect::<Vec<_>>();
     files.sort_unstable_by(|left, right| left.1.cmp(&right.1));
@@ -428,6 +428,14 @@ mod tests {
             fs::write(project.join(name), name).unwrap();
         }
         fs::write(project.join("run_10Hz_30s_1.mzML"), "").unwrap();
+        for name in [
+            "._run_5s.wiff",
+            "._run_5s.wiff.scan",
+            "._Transitions.csv",
+            "._sample_list.csv",
+        ] {
+            fs::write(project.join(name), "metadata").unwrap();
+        }
         // like the sciex workbook, the acquisition method sheet comes before the transitions
         write_workbook(
             &project.join("Trial Transitions.xlsx"),
@@ -463,6 +471,8 @@ mod tests {
         );
         assert!(project.join("wiff_dir/run_10Hz_30s_1.wiff.scan").is_file());
         assert!(project.join("run_10Hz_30s_1.mzML").is_file());
+        assert!(project.join("._run_5s.wiff").is_file());
+        assert!(find_sample_list(&project).is_none());
         assert_eq!(
             fs::read_to_string(project.join("Trial Transitions.csv")).unwrap(),
             "Name,Precursor (Q1) Mass (Da),Fragment (Q3) Mass (Da),XIC Width (Da)\n\

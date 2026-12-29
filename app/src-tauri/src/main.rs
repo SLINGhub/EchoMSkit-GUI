@@ -682,7 +682,9 @@ fn find_named_csv(project: &Path, words: &[&str]) -> Option<PathBuf> {
                     .and_then(|name| name.to_str())
                     .map(|name| name.to_ascii_lowercase())
                     .is_some_and(|name| {
-                        name.ends_with(".csv") && words.iter().all(|word| name.contains(word))
+                        !name.starts_with("._")
+                            && name.ends_with(".csv")
+                            && words.iter().all(|word| name.contains(word))
                     })
         })
         .collect::<Vec<_>>();
@@ -789,6 +791,7 @@ fn list_data_editor_backups(project: &Path, kind: &str) -> Result<Vec<String>, S
         .map_err(|error| error.to_string())?
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| !name.starts_with("._"))
         .collect::<Vec<_>>();
     backups.sort_unstable();
     if let Some(original) = original
@@ -1050,6 +1053,9 @@ fn data_files(directory: &Path) -> DataFiles {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
+        if name.starts_with("._") {
+            continue;
+        }
         match path.extension().and_then(|extension| extension.to_str()) {
             Some(extension) if extension.eq_ignore_ascii_case("wiff") && path.is_file() => {
                 files.wiff += 1;
@@ -1510,6 +1516,7 @@ fn visualizer_list_bounds_backups(
                     .is_some_and(|extension| extension == "csv")
             })
             .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| !name.starts_with("._"))
             .collect()
     } else {
         Vec::new()
@@ -2381,6 +2388,8 @@ mod tests {
         fs::write(data.join("b.WIFF"), []).unwrap();
         fs::write(data.join("B.wiff2"), []).unwrap();
         fs::write(data.join("a.wiff2"), []).unwrap();
+        fs::write(data.join("._a.wiff"), []).unwrap();
+        fs::write(data.join("._other.wiff2"), []).unwrap();
         let files = data_files(&data);
         assert_eq!(
             (files.wiff, files.missing_scans),

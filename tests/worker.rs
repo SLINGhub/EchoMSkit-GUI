@@ -263,6 +263,24 @@ impl Fixture {
 }
 
 #[test]
+fn apple_double_metadata_is_not_an_acquisition_or_sample_list() {
+    let project = Project::with_run();
+    for name in [
+        "wiff_dir/._run.wiff",
+        "wiff_dir/._run.wiff.scan",
+        "wiff_dir/._other.wiff2",
+        "._sample_list.csv",
+    ] {
+        project.write(name, "metadata");
+    }
+    project.succeed("1");
+    project.succeed("2only");
+    assert!(!project.read("acq_time.csv").contains("._"));
+    assert_eq!(project.read("long.csv").lines().count(), 5);
+    assert_eq!(project.read("wiff_dir/._run.wiff"), "metadata");
+}
+
+#[test]
 fn detected_windows_feed_area_calculation() {
     let project = Project::with_run();
     project.succeed("1");
