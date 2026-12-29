@@ -595,21 +595,53 @@ fn write_labeled_results(project: &Path) -> Result<(), String> {
     let file = column("sample")?;
     column("id")?;
     let well = column("well")?;
-    let mut writer = csv::Writer::from_path(results).map_err(|e| e.to_string())?;
+    // replace the last complete export only after the final row succeeds
+    let mut output = tempfile::Builder::new();
+    output.prefix(".echomskit-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = results
+            .metadata()
+            .map_or(0o666, |m| m.permissions().mode() & 0o777);
+        output.permissions(fs::Permissions::from_mode(mode));
+    }
+    let mut pending = output.tempfile_in(project).map_err(|e| e.to_string())?;
+    let mut writer = csv::WriterBuilder::new()
+        .buffer_capacity(64 * 1024)
+        .from_writer(pending.as_file_mut());
     let mut header = headers.iter().collect::<Vec<_>>();
     header.insert(3, "Sample_ID");
     header.push("File");
     writer.write_record(header).map_err(|e| e.to_string())?;
-    for record in reader.records() {
-        let record = record.map_err(|e| e.to_string())?;
-        let sample = ids.get(&record[file], &record[well]);
-        let mut cells = record.iter().collect::<Vec<_>>();
-        cells[file] = sample.map_or("", |s| &s.name);
-        cells.insert(3, sample.map_or("", |s| &s.id));
-        cells.push(&record[file]);
-        writer.write_record(cells).map_err(|e| e.to_string())?;
+    let mut record = csv::StringRecord::new();
+    let mut row = csv::StringRecord::new();
+    while reader.read_record(&mut record).map_err(|e| e.to_string())? {
+        let sample = if ids.is_empty() {
+            None
+        } else {
+            ids.get(&record[file], &record[well])
+        };
+        row.clear();
+        for (i, value) in record.iter().enumerate() {
+            row.push_field(if i == file {
+                sample.map_or("", |s| &s.name)
+            } else {
+                value
+            });
+            if i == 2 {
+                row.push_field(sample.map_or("", |s| &s.id));
+            }
+        }
+        row.push_field(&record[file]);
+        writer
+            .write_byte_record(row.as_byte_record())
+            .map_err(|e| e.to_string())?;
     }
-    writer.flush().map_err(|e| e.to_string())
+    writer.flush().map_err(|e| e.to_string())?;
+    drop(writer);
+    pending.persist(results).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 // removes long.csv when the gui only needed it as a temporary worker output
@@ -2172,6 +2204,32 @@ mod tests {
         assert_eq!(rows[0][9], "run.wiff");
         assert_eq!(rows[4][0], "");
         assert_eq!(rows[2][1], "Cer\ntransition");
+    }
+
+    #[test]
+    fn a_bad_row_cannot_replace_the_previous_export() {
+        let project = TestProject::new("incomplete_export");
+        fs::write(project.0.join(RESULTS), "last good export").unwrap();
+        fs::write(
+            project.0.join("long.csv"),
+            "well,ID,sample\n1 A1,foo,run.wiff\n2 A2,bar\n",
+        )
+        .unwrap();
+        assert!(write_labeled_results(&project.0).is_err());
+        assert_eq!(
+            fs::read_to_string(project.0.join(RESULTS)).unwrap(),
+            "last good export"
+        );
+        fs::write(
+            project.0.join("long.csv"),
+            "well,ID,sample\n1 A1,foo,run.wiff\n",
+        )
+        .unwrap();
+        write_labeled_results(&project.0).unwrap();
+        assert_eq!(
+            fs::read_to_string(project.0.join(RESULTS)).unwrap(),
+            "well,ID,sample,Sample_ID,File\n1 A1,foo,,,run.wiff\n"
+        );
     }
 
     #[test]

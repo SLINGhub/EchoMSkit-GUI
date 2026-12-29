@@ -12,6 +12,7 @@ calamine = { version = "0.38.0", default-features = false }
 csv = "1.4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 toml = "1"

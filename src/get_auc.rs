@@ -3,6 +3,7 @@ use crate::common::{Acq, DATA_DIR, Param, read_acq_time};
 use crate::samples::SampleList;
 use crate::wiff::{Acquisition, Target, extract_xics, read_acquisition};
 use std::error::Error;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 const MISCDIR: &str = "misc";
@@ -47,13 +48,18 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-// keep small fractional signals in the csv without padding integer counts
-fn intensity(value: f64) -> String {
-    let mut text = format!("{value:.6}");
-    while text.ends_with('0') && !text.ends_with(".0") {
-        text.pop();
+// reuse the formatting buffer while preserving the csv precision
+fn push_number(row: &mut csv::StringRecord, text: &mut String, value: f64, intensity: bool) {
+    text.clear();
+    if intensity {
+        write!(text, "{value:.6}").unwrap();
+        while text.ends_with('0') && !text.ends_with(".0") {
+            text.pop();
+        }
+    } else {
+        write!(text, "{value:.3}").unwrap();
     }
-    text
+    row.push_field(text);
 }
 
 fn write_long(
@@ -62,7 +68,9 @@ fn write_long(
     t_list: &[QQ],
     samples: Option<&SampleList>,
 ) -> std::io::Result<()> {
-    let mut wtr = csv::WriterBuilder::new().from_path("long.csv")?;
+    let mut wtr = csv::WriterBuilder::new()
+        .buffer_capacity(64 * 1024)
+        .from_path("long.csv")?;
     let mut header = vec![
         "sample",
         "ID",
@@ -78,6 +86,8 @@ fn write_long(
         header.push("File");
     }
     wtr.write_record(header)?;
+    let mut row = csv::StringRecord::new();
+    let mut number = String::with_capacity(24);
     for (Acq { file, windows }, dat_l_f) in acq_time.iter().zip(dat_l) {
         let labels: Vec<_> = windows
             .iter()
@@ -92,24 +102,27 @@ fn write_long(
         }
         for (qq, dat_l_f_c) in t_list.iter().zip(dat_l_f) {
             for (dat, (label, sample)) in dat_l_f_c.iter().zip(&labels) {
+                row.clear();
                 if samples.is_some() {
-                    wtr.write_field(sample.map_or("", |s| s.name.as_str()))?;
+                    row.push_field(sample.map_or("", |s| &s.name));
                 } else {
-                    wtr.write_field(file)?;
+                    row.push_field(file);
                 }
-                wtr.write_field(&qq.name)?;
-                wtr.write_field(label)?;
+                row.push_field(&qq.name);
+                row.push_field(label);
                 if samples.is_some() {
-                    wtr.write_field(sample.map_or("", |s| s.id.as_str()))?;
+                    row.push_field(sample.map_or("", |s| &s.id));
                 }
-                let values = [
-                    &format!("{:.3}", dat.beg),
-                    &format!("{:.3}", dat.end),
-                    &format!("{:.3}", dat.rt),
-                    &intensity(dat.auc),
-                    &intensity(dat.height),
-                ];
-                wtr.write_record(values.into_iter().chain(samples.map(|_| file)))?;
+                for value in [dat.beg, dat.end, dat.rt] {
+                    push_number(&mut row, &mut number, value, false);
+                }
+                for value in [dat.auc, dat.height] {
+                    push_number(&mut row, &mut number, value, true);
+                }
+                if samples.is_some() {
+                    row.push_field(file);
+                }
+                wtr.write_byte_record(row.as_byte_record())?;
             }
         }
     }
@@ -140,8 +153,21 @@ fn parse_auc(
 
     // build the whole plot first so a failure never leaves a partial file behind
     // a zero count marks a versioned plot. v2 stores time and intensity as f64
-    let mut bufp = vec![0, 0, 2, 0];
-    bufp.write_all(&u16::try_from(t_list.len())?.to_le_bytes())?;
+    let count = u16::try_from(t_list.len())?;
+    u16::try_from(windows.len())?;
+    let window_bytes = windows
+        .iter()
+        .map(|(label, _, _)| label.len() + 9)
+        .sum::<usize>();
+    let bytes = t_list
+        .iter()
+        .zip(&xics)
+        .map(|(trans, xic)| trans.name.len() + 7 + xic.len() * 16 + window_bytes)
+        .sum::<usize>();
+    let mut bufp = Vec::new();
+    bufp.try_reserve_exact(6 + bytes)?;
+    bufp.extend_from_slice(&[0, 0, 2, 0]);
+    bufp.extend_from_slice(&count.to_le_bytes());
     let rows = t_list
         .iter()
         .zip(&xics)
@@ -282,7 +308,7 @@ fn plot_bounds(
 }
 
 fn print_plot(
-    bufp: &mut impl Write,
+    bufp: &mut Vec<u8>,
     trans: &QQ,
     rt_i_l: &[(f64, f64)],
     windows: &[(String, f32, f32)],
@@ -294,9 +320,11 @@ fn print_plot(
     bufp.write_all(trans.name.as_bytes())?;
     bufp.write_all(b"\0")?;
     bufp.write_all(&u32::try_from(rt_i_l.len())?.to_le_bytes())?;
-    for x in rt_i_l {
-        bufp.write_all(&x.0.to_le_bytes())?;
-        bufp.write_all(&x.1.to_le_bytes())?;
+    let start = bufp.len();
+    bufp.resize(start + rt_i_l.len() * 16, 0);
+    for (bytes, &(rt, intensity)) in bufp[start..].chunks_exact_mut(16).zip(rt_i_l) {
+        bytes[..8].copy_from_slice(&rt.to_le_bytes());
+        bytes[8..].copy_from_slice(&intensity.to_le_bytes());
     }
     bufp.write_all(&u16::try_from(windows.len())?.to_le_bytes())?;
     let bounds = plot_bounds(rt_i_l, windows, splits);
@@ -478,6 +506,23 @@ fn read_assay(assay_f: &Path, tolerance: Option<f64>) -> Result<Vec<QQ>, Box<dyn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_fields_keep_precision_and_trailing_zero_conventions() {
+        let mut row = csv::StringRecord::new();
+        let mut text = String::new();
+        for value in [0.0, -0.0, 0.00000051, 0.0190005, 17.125, 1e22, f64::MAX] {
+            row.clear();
+            push_number(&mut row, &mut text, value, false);
+            push_number(&mut row, &mut text, value, true);
+            let mut expected = format!("{value:.6}");
+            while expected.ends_with('0') && !expected.ends_with(".0") {
+                expected.pop();
+            }
+            assert_eq!(&row[0], format!("{value:.3}"));
+            assert_eq!(&row[1], expected);
+        }
+    }
 
     #[test]
     fn sciex_headers_map_by_name() {
