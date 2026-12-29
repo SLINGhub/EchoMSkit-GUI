@@ -561,7 +561,12 @@ fn xic_width_is_the_full_span_and_weights_both_profile_edges() {
         .skip(1)
         .map(|line| line.rsplit(',').next().unwrap())
         .collect();
-    assert_eq!(heights, ["15.0", "15.0", "20.0", "20.0", "15.0", "15.0"]);
+    // the upper edge of the wide window is sqrt(100.002) * 10000,
+    // just short of bin 100001. keep that fraction in the export
+    assert_eq!(
+        heights,
+        ["15.0", "15.0", "19.999975", "19.999975", "15.0", "15.0"]
+    );
 }
 
 #[test]

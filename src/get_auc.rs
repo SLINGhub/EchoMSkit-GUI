@@ -1,3 +1,4 @@
+use crate::acq_time::{self, Split};
 use crate::common::{Acq, DATA_DIR, Param, read_acq_time};
 use crate::wiff::{Acquisition, Target, extract_xics, read_acquisition};
 use std::error::Error;
@@ -11,13 +12,25 @@ const DEFAULT_HALF_WIDTH: f64 = 0.01;
 pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(MISCDIR)?;
     let t_list = read_assay(&param_t.t_list, param_t.mass_tolerance)?;
-    let (_, acq_time) = read_acq_time()?;
+    let (duration, acq_time) = read_acq_time()?;
+    let duration = duration.filter(|&s| s == param_t.sample_duration);
     let dat_l: Vec<_> = acq_time
         .iter()
-        .map(|acq| parse_auc(acq, &t_list).map_err(|error| format!("{}: {error}", acq.file)))
+        .map(|acq| {
+            parse_auc(acq, &t_list, duration).map_err(|error| format!("{}: {error}", acq.file))
+        })
         .collect::<Result<_, _>>()?;
     write_long(&dat_l, &acq_time, &t_list)?;
     Ok(())
+}
+
+// keep small fractional signals in the csv without padding integer counts
+fn intensity(value: f64) -> String {
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') && !text.ends_with(".0") {
+        text.pop();
+    }
+    text
 }
 
 fn write_long(dat_l: &[Vec<Vec<RowDat>>], acq_time: &[Acq], t_list: &[QQ]) -> std::io::Result<()> {
@@ -34,16 +47,16 @@ fn write_long(dat_l: &[Vec<Vec<RowDat>>], acq_time: &[Acq], t_list: &[QQ]) -> st
     ])?;
     for (Acq { file, windows }, dat_l_f) in acq_time.iter().zip(dat_l) {
         for (qq, dat_l_f_c) in t_list.iter().zip(dat_l_f) {
-            for (dat, (label, beg, end)) in dat_l_f_c.iter().zip(windows) {
+            for (dat, (label, _, _)) in dat_l_f_c.iter().zip(windows) {
                 wtr.write_record([
                     file,
                     &qq.name,
                     label,
-                    &format!("{beg:.3}"),
-                    &format!("{end:.3}"),
+                    &format!("{:.3}", dat.beg),
+                    &format!("{:.3}", dat.end),
                     &format!("{:.3}", dat.rt),
-                    &format!("{:.1}", dat.auc),
-                    &format!("{:.1}", dat.height),
+                    &intensity(dat.auc),
+                    &intensity(dat.height),
                 ])?;
             }
         }
@@ -54,6 +67,7 @@ fn write_long(dat_l: &[Vec<Vec<RowDat>>], acq_time: &[Acq], t_list: &[QQ]) -> st
 fn parse_auc(
     Acq { file, windows }: &Acq,
     t_list: &[QQ],
+    duration: Option<f32>,
 ) -> Result<Vec<Vec<RowDat>>, Box<dyn Error>> {
     println!("{file:?}");
     let wiff = Path::new(DATA_DIR).join(file);
@@ -63,6 +77,9 @@ fn parse_auc(
         .map(|trans| target(trans, &acquisition))
         .collect::<Result<Vec<_>, _>>()?;
     let xics = extract_xics(&wiff, &acquisition, &targets)?;
+    let splits = duration
+        .and_then(|s| acq_time::splits(&acquisition, windows, s))
+        .unwrap_or_default();
 
     // build the whole plot first so a failure never leaves a partial file behind
     // a zero count marks a versioned plot. v2 stores time and intensity as f64
@@ -71,7 +88,7 @@ fn parse_auc(
     let rows = t_list
         .iter()
         .zip(&xics)
-        .map(|(trans, xic)| print_plot(&mut bufp, trans, xic, windows))
+        .map(|(trans, xic)| print_plot(&mut bufp, trans, xic, windows, &splits))
         .collect::<Result<_, _>>()?;
     std::fs::write(Path::new(MISCDIR).join(format!("plot_{file}.bin")), bufp)?;
     Ok(rows)
@@ -126,11 +143,83 @@ fn window_points(xic: &[(f64, f64)], beg: f64, end: f64) -> (usize, usize) {
     (first, last)
 }
 
+// follow a falling edge to the local minimum without walking through a
+// flat baseline or into the middle of the ejection
+fn split_points(xic: &[(f64, f64)], split: Split) -> (usize, usize) {
+    let mut first = split.first;
+    let mut last = xic[split.first..=split.last].partition_point(|p| p.0 < split.end) + split.first;
+    if last > split.last || (last > first && split.end - xic[last - 1].0 <= xic[last].0 - split.end)
+    {
+        last -= 1;
+    }
+    while first < last && xic[first + 1].0 <= split.rise && xic[first + 1].1 < xic[first].1 {
+        first += 1;
+    }
+    while last > first && xic[last - 1].0 >= split.fall && xic[last - 1].1 < xic[last].1 {
+        last -= 1;
+    }
+    while last < split.last && xic[last + 1].1 < xic[last].1 {
+        last += 1;
+    }
+    (first, last)
+}
+
+#[derive(Debug, PartialEq)]
+struct Bounds {
+    first: usize,
+    last: usize,
+    aligned: bool,
+}
+
+fn plot_bounds(
+    xic: &[(f64, f64)],
+    windows: &[(String, f32, f32)],
+    splits: &[Option<Split>],
+) -> Vec<Bounds> {
+    let mut bounds: Vec<Bounds> = Vec::with_capacity(windows.len());
+    for (i, (_, beg, end)) in windows.iter().enumerate() {
+        let split = splits
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|s| s.last < xic.len());
+        let (mut first, mut last) = match split {
+            Some(split) => split_points(xic, split),
+            None => window_points(xic, f64::from(*beg), f64::from(*end)),
+        };
+        if let Some(previous) = bounds.last_mut() {
+            // two windows can share a baseline point, never a trapezoid
+            if previous.aligned {
+                previous.last = previous.last.min(first.max(previous.first));
+            } else if split.is_some() {
+                first = first.max(previous.last.min(last));
+            }
+        }
+        // keep one zero immediately before and after the signal. a completely
+        // blank well keeps its full span so it remains useful in the viewer
+        if split.is_some() && xic[first..=last].iter().any(|p| p.1 > 0.0) {
+            while first < last && xic[first].1 == 0.0 && xic[first + 1].1 == 0.0 {
+                first += 1;
+            }
+            while last > first && xic[last].1 == 0.0 && xic[last - 1].1 == 0.0 {
+                last -= 1;
+            }
+        }
+        bounds.push(Bounds {
+            first,
+            last,
+            aligned: split.is_some(),
+        });
+    }
+    bounds
+}
+
 fn print_plot(
     bufp: &mut impl Write,
     trans: &QQ,
     rt_i_l: &[(f64, f64)],
     windows: &[(String, f32, f32)],
+    splits: &[Option<Split>],
 ) -> Result<Vec<RowDat>, Box<dyn Error>> {
     if rt_i_l.is_empty() {
         return Err(format!("Transition {} has no scans", trans.name).into());
@@ -143,13 +232,20 @@ fn print_plot(
         bufp.write_all(&x.1.to_le_bytes())?;
     }
     bufp.write_all(&u16::try_from(windows.len())?.to_le_bytes())?;
+    let bounds = plot_bounds(rt_i_l, windows, splits);
     windows
         .iter()
-        .map(|(lab, beg, end)| {
+        .zip(bounds)
+        .map(|((lab, beg, end), bounds)| {
             bufp.write_all(lab.as_bytes())?;
             bufp.write_all(b"\0")?;
-            let (pos0, last) = window_points(rt_i_l, f64::from(*beg), f64::from(*end));
-            let pos1 = last + 1;
+            let pos0 = bounds.first;
+            let (beg, end) = if bounds.aligned {
+                (rt_i_l[pos0].0, rt_i_l[bounds.last].0)
+            } else {
+                (f64::from(*beg), f64::from(*end))
+            };
+            let pos1 = bounds.last + 1;
             bufp.write_all(&u32::try_from(pos0 + 1)?.to_le_bytes())?;
             bufp.write_all(&u32::try_from(pos1)?.to_le_bytes())?;
             // minutes to seconds, halved for the trapezoids
@@ -160,13 +256,21 @@ fn print_plot(
             let (rt, height): (f64, f64) = rt_i_l[pos0..pos1]
                 .iter()
                 .max_by(|x, y| x.1.total_cmp(&y.1))
-                .map_or((f64::from(*beg), 0.), |x| *x);
-            Ok(RowDat { auc, height, rt })
+                .map_or((beg, 0.), |x| *x);
+            Ok(RowDat {
+                beg,
+                end,
+                auc,
+                height,
+                rt,
+            })
         })
         .collect()
 }
 
 struct RowDat {
+    beg: f64,
+    end: f64,
     auc: f64,
     height: f64,
     rt: f64,
@@ -323,7 +427,7 @@ mod tests {
             half_width: 0.01,
         };
         let windows = [("w".into(), 0.09, 0.21), ("saved".into(), 0.1004, 0.1996)];
-        let rows = print_plot(&mut buf, &trans, &xic, &windows).unwrap();
+        let rows = print_plot(&mut buf, &trans, &xic, &windows, &[]).unwrap();
         // both ramps count, trapezoids in intensity seconds
         assert!((rows[0].auc - 60.0 * 0.1 * 60.0 / 2.0).abs() < 1e-3);
         assert_eq!((rows[0].rt, rows[0].height), (0.2, 20.0));
@@ -333,5 +437,58 @@ mod tests {
         assert_eq!(tail, [2, 0, 0, 0, 3, 0, 0, 0]);
         assert_eq!(window_points(&xic, 0.5, 0.6), (3, 3));
         assert_eq!(window_points(&xic, -1.0, -0.5), (0, 0));
+    }
+
+    #[test]
+    fn split_keeps_the_point_before_the_ramp_and_stops_at_the_trailing_valley() {
+        let window = [("1 A1".into(), 2.0, 6.0)];
+        let split = Split {
+            first: 0,
+            last: 8,
+            rise: 3.0,
+            fall: 5.0,
+            end: 7.2,
+        };
+        let bounds = |signal: [f64; 9]| {
+            let xic: Vec<_> = signal
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i as f64, v))
+                .collect();
+            plot_bounds(&xic, &window, &[Some(split)]).remove(0)
+        };
+        let result = |first, last| Bounds {
+            first,
+            last,
+            aligned: true,
+        };
+        assert_eq!(bounds([0., 0., 0., 4., 8., 3., 0., 0., 10.]), result(2, 6));
+        assert_eq!(bounds([3., 1., 4., 5., 8., 4., 1., 2., 10.]), result(1, 6));
+        assert_eq!(bounds([1., 1., 4., 5., 8., 5., 4., 3., 2.]), result(0, 8));
+        assert_eq!(bounds([0.; 9]), result(0, 7));
+    }
+
+    #[test]
+    fn aligned_windows_cannot_integrate_the_same_segment_twice() {
+        let xic: Vec<_> = (0..15).map(|i| (f64::from(i), 1.0)).collect();
+        let windows = [("1".into(), 1.0, 7.0), ("2".into(), 6.0, 13.0)];
+        let a = Some(Split {
+            first: 0,
+            last: 8,
+            rise: 2.0,
+            fall: 5.0,
+            end: 8.0,
+        });
+        let b = Some(Split {
+            first: 6,
+            last: 14,
+            rise: 8.0,
+            fall: 11.0,
+            end: 14.0,
+        });
+        for (splits, shared) in [([a, b], 6), ([a, None], 6), ([None, b], 7)] {
+            let bounds = plot_bounds(&xic, &windows, &splits);
+            assert_eq!((bounds[0].last, bounds[1].first), (shared, shared));
+        }
     }
 }

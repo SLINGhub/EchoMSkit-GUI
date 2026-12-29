@@ -34,7 +34,7 @@ The sample list has `File`, `Index` and `Sample_ID` columns. `Index` is the ejec
 ## Outputs
 
 - `acq_time.csv` lists the detected window of every ejection, labelled with its number and the Echo well. Each window is `sample_duration` plus one scan cycle on either side, so the rising edge of late-cycle transitions stays inside; back to back windows meet halfway instead of overlapping. Edited bounds are kept on later runs unless `sample_duration` changes.
-- `long.csv` (command line) or `EchoMSkit_results.csv` (GUI) has the window start and end, apex time, area and height per transition and sample. Times are in minutes.
+- `long.csv` (command line) or `EchoMSkit_results.csv` (GUI) has the window start and end, apex time, area and height per transition and sample. Times are in minutes. Areas use trapezoids in intensity-seconds. Areas and heights retain up to six decimal places.
 - `misc/` holds the chromatogram data used by the GUI visualizer and the PDF plots.
 
 ## Command line
@@ -135,3 +135,12 @@ This retains isolated counts and avoids losing a whole peak when its centroid
 moves beyond a narrow window. Scan times and intensities are stored at double
 precision in new plot files. The visualizer and PDF script also read older plots.
 Rerun the calculation to replace previously centroided traces.
+
+For regular runs with at least three measured ejections and room for a
+baseline between them, EchoMSkit estimates the ejection spacing from the
+total ion trace. It aligns each transition to local minima in those gaps,
+keeping one baseline point on each side of the signal. The plot and result
+row use those scan bounds. This is an estimate from the acquisition, so
+check the plots when using a new method. Irregular or tightly spaced runs
+keep the detected windows. Editing either bound in `acq_time.csv` overrides
+alignment for that well without moving the timing estimate for the rest.

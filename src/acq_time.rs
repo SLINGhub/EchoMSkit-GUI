@@ -19,7 +19,7 @@ pub fn read(param_t: &Param) -> Result<(), Box<dyn Error>> {
         }
         let acquisition = read_acquisition(&Path::new(DATA_DIR).join(&file))
             .map_err(|error| format!("{file}: {error}"))?;
-        let (windows, placed) = detect(&acquisition, param_t);
+        let (windows, placed) = detect(&acquisition, param_t.sample_duration);
         if !placed.is_empty() {
             let names = placed
                 .iter()
@@ -84,8 +84,8 @@ the way from the low to the high tic level form plateaus, and plateaus spanning
 several sample durations (back to back ejections) are split evenly. each window
 is the sample duration plus a scan cycle on both sides. returns the windows and
 the indices of any placed by fill_blanks */
-fn detect(acquisition: &Acquisition, param_t: &Param) -> (Vec<(f32, f32)>, Vec<usize>) {
-    let duration = param_t.sample_duration / 60.0;
+fn detect(acquisition: &Acquisition, seconds: f32) -> (Vec<(f32, f32)>, Vec<usize>) {
+    let duration = seconds / 60.0;
     let cycles = acquisition
         .scans
         .chunks(acquisition.experiments.len())
@@ -137,6 +137,98 @@ fn detect(acquisition: &Acquisition, param_t: &Param) -> (Vec<(f32, f32)>, Vec<u
     let placed = fill_blanks(&mut windows, acquisition.wells.len(), duration);
     widen(&mut windows, period);
     (windows, placed)
+}
+
+// the split starts on the same cycle for all experiments. the final scan
+// depends on the experiment's position in the cycle and its own baseline
+#[derive(Clone, Copy)]
+pub struct Split {
+    pub first: usize,
+    pub last: usize,
+    pub end: f64,
+    pub rise: f64,
+    pub fall: f64,
+}
+
+pub fn splits(
+    acquisition: &Acquisition,
+    saved: &[(String, f32, f32)],
+    seconds: f32,
+) -> Option<Vec<Option<Split>>> {
+    let count = saved.len();
+    if count < 3 || (!acquisition.wells.is_empty() && acquisition.wells.len() != count) {
+        return None;
+    }
+    let (detected, placed) = detect(acquisition, seconds);
+    if detected.len() != count || count - placed.len() < 3 {
+        return None;
+    }
+    let times = acquisition
+        .scans
+        .iter()
+        .step_by(acquisition.experiments.len())
+        .map(|scan| scan.time)
+        .collect::<Vec<_>>();
+    fit_splits(&times, &detected, saved, f64::from(seconds) / 60.0)
+}
+
+fn fit_splits(
+    times: &[f64],
+    detected: &[(f32, f32)],
+    saved: &[(String, f32, f32)],
+    duration: f64,
+) -> Option<Vec<Option<Split>>> {
+    // use the original windows at acq_time.csv precision. dragging one well
+    // must neither move the fit for its neighbours nor undo the manual edit
+    let rounded = |value: f32| ((f64::from(value) * 1000.0).round_ties_even() / 1000.0) as f32;
+    let nominal = detected
+        .iter()
+        .map(|&(beg, end)| (rounded(beg), rounded(end)))
+        .collect::<Vec<_>>();
+    if ejection_steps(&nominal)?.iter().any(|&n| n != 1) {
+        return None;
+    }
+    let centers = nominal
+        .iter()
+        .map(|&(a, b)| (f64::from(a) + f64::from(b)) / 2.0)
+        .collect::<Vec<_>>();
+    let n = centers.len() as f64;
+    let spacing = (centers.last()? - centers.first()?) / (n - 1.0);
+    let mut periods = times.windows(2).map(|p| p[1] - p[0]).collect::<Vec<_>>();
+    periods.sort_unstable_by(f64::total_cmp);
+    let cycle = *periods.get(periods.len() / 2)?;
+    // short gaps, dropped cycles and irregular ejections don't give us a
+    // reliable baseline on each side. keep the original windows in those runs
+    if cycle <= 0.0
+        || spacing - duration < 3.0 * cycle
+        || spacing > 2.0 * duration
+        || periods.iter().any(|p| (p - cycle).abs() > cycle / 2.0)
+    {
+        return None;
+    }
+    let origin = centers.iter().sum::<f64>() / n - (n - 1.0) * spacing / 2.0;
+    let mut result = Vec::with_capacity(saved.len());
+    for (i, ((_, beg, end), bounds)) in saved.iter().zip(nominal).enumerate() {
+        let center = origin + i as f64 * spacing;
+        if (centers[i] - center).abs() > cycle {
+            return None;
+        }
+        // take one cycle before the cycle nearest the middle of the gap.
+        // leave a quarter cycle of tolerance for the trailing ramp when
+        // rounding to the nearest scan in the individual experiment
+        let start = center - spacing / 2.0 - 1.5 * cycle;
+        let first = times.partition_point(|&time| time < start);
+        let last = first.checked_add((spacing / cycle).ceil() as usize)?;
+        let automatic = (*beg, *end) == bounds && start >= times[0] && last < times.len();
+        result.push(automatic.then_some(Split {
+            first,
+            last,
+            end: start + spacing + cycle / 4.0,
+            rise: center - duration / 2.0,
+            fall: center + duration / 2.0 - 1.5 * cycle,
+        }));
+    }
+    Some(result)
 }
 
 /* the plateaus come from the summed tic, so a transition scanned late in the
@@ -285,5 +377,26 @@ mod tests {
         assert_eq!(ejection_steps(&windows(&[1.0, 2.0, 4.0])), Some(vec![1, 2]));
         assert_eq!(ejection_steps(&windows(&[1.0, 2.0, 2.4, 3.0])), None);
         assert_eq!(ejection_steps(&windows(&[1.0])), None);
+    }
+
+    #[test]
+    fn only_unedited_windows_on_a_reliable_cadence_are_aligned() {
+        let mut times: Vec<_> = (0..50).map(|i| f64::from(i) / 10.0).collect();
+        let detected = windows(&[1.0, 2.0, 3.0, 4.0]);
+        let mut saved = label("run", &[], detected.clone());
+        let original = fit_splits(&times, &detected, &saved, 0.6).unwrap();
+        assert!(original.iter().all(Option::is_some));
+        saved[1].1 += 0.001;
+        let edited = fit_splits(&times, &detected, &saved, 0.6).unwrap();
+        assert!(edited[1].is_none());
+        for i in [0, 2, 3] {
+            assert_eq!(edited[i].unwrap().first, original[i].unwrap().first);
+            assert_eq!(edited[i].unwrap().end, original[i].unwrap().end);
+        }
+        let irregular = windows(&[1.0, 2.2, 3.0, 4.0]);
+        assert!(fit_splits(&times, &irregular, &saved, 0.6).is_none());
+        assert!(fit_splits(&times, &detected, &saved, 0.8).is_none());
+        times.remove(12);
+        assert!(fit_splits(&times, &detected, &saved, 0.6).is_none());
     }
 }
