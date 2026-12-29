@@ -721,3 +721,71 @@ fn worklist_names_ids_and_acquisitions_stay_separate_in_the_export() {
     assert!(project.fail("2only").contains("conflicting sample names"));
     assert_eq!(project.read("long.csv"), before);
 }
+
+#[test]
+fn scan_chunks_keep_the_last_partial_cycle_and_report_late_corruption() {
+    let project = Project::new();
+    project.write_wiff(&Fixture {
+        cycles: 31,
+        partial_last_cycle: true,
+        ..Fixture::default()
+    });
+    project.succeed("1");
+    let message = project.succeed("2only");
+    let original = project.read("long.csv");
+    let plot = project.0.join("misc/plot_run.wiff.bin");
+    let bytes = fs::read(&plot).unwrap();
+    // a sparse tail selects the chunked reader without changing the index
+    let path = project.0.join(format!("{WIFF}.scan"));
+    let mut data = fs::read(&path).unwrap();
+    let pad = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap()
+    };
+    pad();
+    assert_eq!(project.succeed("2only"), message);
+    assert_eq!(project.read("long.csv"), original);
+    assert_eq!(fs::read(&plot).unwrap(), bytes);
+    let at = data.len() - 4;
+    data[at..].fill(0x7f);
+    fs::write(&path, data).unwrap();
+    pad();
+    assert!(project.fail("2only").contains("unknown encoding"));
+    assert_eq!(project.read("long.csv"), original);
+    assert_eq!(fs::read(&plot).unwrap(), bytes);
+}
+
+#[test]
+fn processing_files_in_parallel_keeps_acquisition_order_and_stops_writes_on_error() {
+    let project = Project::with_run();
+    project.succeed("1");
+    let existing = project.read("acq_time.csv").replace("0.043", "0.053");
+    project.write("acq_time.csv", &existing);
+    for file in ["z", "a", "b", "c"] {
+        Fixture::default().write(&project.0.join(format!("wiff_dir/{file}.wiff")));
+    }
+    let log = project.succeed("1");
+    assert!(log.find("a.wiff") < log.find("z.wiff"));
+    let windows = project.read("acq_time.csv");
+    assert!(windows.contains("run.wiff,,\n1 A1,0.053"));
+    let log = project.succeed("2only");
+    let csv = project.read("long.csv");
+    for pair in ["a.wiff", "b.wiff", "c.wiff", "run.wiff", "z.wiff"].windows(2) {
+        for text in [&log, &windows, &csv] {
+            assert!(text.find(pair[0]).unwrap() < text.find(pair[1]).unwrap());
+        }
+    }
+    project.write("wiff_dir/b.wiff.scan", "bad scan");
+    project.write("wiff_dir/c.wiff.scan", "another bad scan");
+    let untouched = "misc/plot_run.wiff.bin";
+    project.write(untouched, "prior data");
+    let err = project.fail("2only");
+    assert!(err.contains("b.wiff"), "{err}");
+    assert!(!err.contains("c.wiff"), "{err}");
+    assert_eq!(project.read(untouched), "prior data");
+    assert_eq!(project.read("long.csv"), csv);
+}

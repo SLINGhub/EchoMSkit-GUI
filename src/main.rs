@@ -1,6 +1,7 @@
 mod acq_time;
 mod common;
 mod get_auc;
+mod parallel;
 mod samples;
 mod wiff;
 use std::error::Error;

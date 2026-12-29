@@ -338,6 +338,7 @@ pub fn extract_xics(
     wiff: &Path,
     acquisition: &Acquisition,
     targets: &[Target],
+    workers: usize,
 ) -> Result<Vec<Xic>, Box<dyn Error>> {
     let experiments = acquisition.experiments.len();
     let mut by_experiment = vec![Vec::new(); experiments];
@@ -354,34 +355,78 @@ pub fn extract_xics(
     for group in &mut by_experiment {
         group.sort_unstable_by(|left, right| left.1.total_cmp(&right.1));
     }
-    let cycles = acquisition.scans.len().div_ceil(experiments);
-    let mut xics = (0..targets.len())
-        .map(|_| Vec::with_capacity(cycles))
-        .collect::<Vec<_>>();
-
-    let scan = File::open(scan_path(wiff)).map_err(|error| match error.kind() {
+    let path = scan_path(wiff);
+    let mut scan = File::open(&path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => {
             "the .wiff.scan file next to the .wiff was not found, it holds the scan data"
                 .to_string()
         }
         _ => format!(".wiff.scan could not be opened: {error}"),
     })?;
-    let mut reader = BufReader::with_capacity(1 << 20, scan);
-    reader.seek(SeekFrom::Start(SCAN_FILE_HEADER))?;
+    scan.seek(SeekFrom::Start(SCAN_FILE_HEADER))?;
     let mut block = [0_u8; 24];
-    reader.read_exact(&mut block)?;
+    scan.read_exact(&mut block)?;
     if u32::from_le_bytes(le(&block, 0).unwrap()) != SCAN_BLOCK_MAGIC
         || u32::from_le_bytes(le(&block, 8).unwrap()) != 1
     {
         return Err("the .wiff.scan file does not start with sample 1".into());
     }
-    let data_start = SCAN_FILE_HEADER + 24;
+    // each chunk starts at experiment zero and reads its own scan headers
+    let chunks = workers
+        .min((scan.metadata()?.len() / (16 << 20)) as usize)
+        .max(1);
+    let scans = &acquisition.scans;
+    if chunks == 1 {
+        return extract_chunk(scan, scans, 0, &by_experiment, targets.len());
+    }
+    let cycles = scans.len().div_ceil(experiments);
+    let chunk_size = cycles.div_ceil(chunks) * experiments;
+    let starts: Vec<_> = (0..scans.len()).step_by(chunk_size).collect();
+    let parts = crate::parallel::map(&starts, |&start| {
+        let offset = if start == 0 {
+            0
+        } else {
+            let previous = &scans[start - 1];
+            previous.offset + u64::from(previous.size)
+        };
+        let chunk = &scans[start..(start + chunk_size).min(scans.len())];
+        // a cloned descriptor would share the seek position
+        File::open(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|file| {
+                extract_chunk(file, chunk, offset, &by_experiment, targets.len())
+                    .map_err(|e| e.to_string())
+            })
+    });
+    let mut xics = (0..targets.len())
+        .map(|_| Vec::with_capacity(cycles))
+        .collect::<Vec<_>>();
+    for part in parts {
+        for (trace, points) in xics.iter_mut().zip(part?) {
+            trace.extend(points);
+        }
+    }
+    Ok(xics)
+}
 
-    let mut cursor = data_start;
+fn extract_chunk(
+    mut file: File,
+    scans: &[ScanEntry],
+    mut cursor: u64,
+    by_experiment: &[Vec<(usize, f64, f64)>],
+    targets: usize,
+) -> Result<Vec<Xic>, Box<dyn Error>> {
+    let experiments = by_experiment.len();
+    let cycles = scans.len().div_ceil(experiments);
+    let mut xics = (0..targets)
+        .map(|_| Vec::with_capacity(cycles))
+        .collect::<Vec<_>>();
+    file.seek(SeekFrom::Start(SCAN_FILE_HEADER + 24 + cursor))?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut record = Vec::new();
     let mut windows = Vec::new();
-    for (scan_index, scan) in acquisition.scans.iter().enumerate() {
-        let marker = data_start + scan.offset;
+    for (scan_index, scan) in scans.iter().enumerate() {
+        let marker = scan.offset;
         let header_len = marker
             .checked_sub(cursor)
             .filter(|len| (1..1 << 16).contains(len))

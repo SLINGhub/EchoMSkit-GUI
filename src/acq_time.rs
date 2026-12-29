@@ -12,25 +12,40 @@ pub fn read(param_t: &Param) -> Result<(), Box<dyn Error>> {
         _ => Vec::new(),
     };
     let mut acq_time = Vec::new();
+    let mut missing = Vec::new();
     for file in data_files()? {
         if let Some(index) = previous.iter().position(|acq| acq.file == file) {
             acq_time.push(previous.swap_remove(index));
-            continue;
+        } else {
+            missing.push(acq_time.len());
+            acq_time.push(Acq {
+                file,
+                windows: Vec::new(),
+            });
         }
-        let acquisition = read_acquisition(&Path::new(DATA_DIR).join(&file))
-            .map_err(|error| format!("{file}: {error}"))?;
-        let (windows, placed) = detect(&acquisition, param_t.sample_duration);
-        if !placed.is_empty() {
-            let names = placed
-                .iter()
-                .map(|&index| format!("{} {}", index + 1, acquisition.wells[index]))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("{file:?}: no signal for {names}, placed from the ejection spacing");
+    }
+    for batch in missing.chunks(crate::parallel::workers().min(4)) {
+        let acquisitions = crate::parallel::map(batch, |&index| {
+            let file = &acq_time[index].file;
+            read_acquisition(&Path::new(DATA_DIR).join(file))
+                .map_err(|error| format!("{file}: {error}"))
+        });
+        for (&index, result) in batch.iter().zip(acquisitions) {
+            let acquisition = result?;
+            let file = &acq_time[index].file;
+            let (windows, placed) = detect(&acquisition, param_t.sample_duration);
+            if !placed.is_empty() {
+                let names = placed
+                    .iter()
+                    .map(|&index| format!("{} {}", index + 1, acquisition.wells[index]))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("{file:?}: no signal for {names}, placed from the ejection spacing");
+            }
+            let windows = label(file, &acquisition.wells, windows);
+            println!("{file:?}: {} samples", windows.len());
+            acq_time[index].windows = windows;
         }
-        let windows = label(&file, &acquisition.wells, windows);
-        println!("{file:?}: {} samples", windows.len());
-        acq_time.push(Acq { file, windows });
     }
     write_acq_time(&acq_time, param_t.sample_duration)
 }

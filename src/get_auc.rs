@@ -20,12 +20,29 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     }
     let (duration, acq_time) = read_acq_time()?;
     let duration = duration.filter(|&s| s == param_t.sample_duration);
-    let dat_l: Vec<_> = acq_time
-        .iter()
-        .map(|acq| {
-            parse_auc(acq, &t_list, duration).map_err(|error| format!("{}: {error}", acq.file))
-        })
-        .collect::<Result<_, _>>()?;
+    let mut dat_l = Vec::with_capacity(acq_time.len());
+    let workers = crate::parallel::workers();
+    // limit the number of acquisitions and complete plot buffers in memory
+    for batch in acq_time.chunks(workers.min(4)) {
+        println!("{:?}", batch[0].file);
+        let results = crate::parallel::map(batch, |acq| {
+            parse_auc(acq, &t_list, duration, workers / batch.len()).map_err(|err| err.to_string())
+        });
+        // save in order, including when the same file appears twice
+        for (i, (acq, result)) in batch.iter().zip(results).enumerate() {
+            let file = &acq.file;
+            if i > 0 {
+                println!("{file:?}");
+            }
+            let plot = result.map_err(|error| format!("{file}: {error}"))?;
+            std::fs::write(
+                Path::new(MISCDIR).join(format!("plot_{file}.bin")),
+                plot.bytes,
+            )
+            .map_err(|error| format!("{file}: {error}"))?;
+            dat_l.push(plot.rows);
+        }
+    }
     write_long(&dat_l, &acq_time, &t_list, samples.as_ref())?;
     Ok(())
 }
@@ -99,19 +116,24 @@ fn write_long(
     wtr.flush()
 }
 
+struct Plot {
+    bytes: Vec<u8>,
+    rows: Vec<Vec<RowDat>>,
+}
+
 fn parse_auc(
     Acq { file, windows }: &Acq,
     t_list: &[QQ],
     duration: Option<f32>,
-) -> Result<Vec<Vec<RowDat>>, Box<dyn Error>> {
-    println!("{file:?}");
+    workers: usize,
+) -> Result<Plot, Box<dyn Error>> {
     let wiff = Path::new(DATA_DIR).join(file);
     let acquisition = read_acquisition(&wiff)?;
     let targets = t_list
         .iter()
         .map(|trans| target(trans, &acquisition))
         .collect::<Result<Vec<_>, _>>()?;
-    let xics = extract_xics(&wiff, &acquisition, &targets)?;
+    let xics = extract_xics(&wiff, &acquisition, &targets, workers)?;
     let splits = duration
         .and_then(|s| acq_time::splits(&acquisition, windows, s))
         .unwrap_or_default();
@@ -125,8 +147,7 @@ fn parse_auc(
         .zip(&xics)
         .map(|(trans, xic)| print_plot(&mut bufp, trans, xic, windows, &splits))
         .collect::<Result<_, _>>()?;
-    std::fs::write(Path::new(MISCDIR).join(format!("plot_{file}.bin")), bufp)?;
-    Ok(rows)
+    Ok(Plot { bytes: bufp, rows })
 }
 
 fn target(trans: &QQ, acquisition: &Acquisition) -> Result<Target, String> {
