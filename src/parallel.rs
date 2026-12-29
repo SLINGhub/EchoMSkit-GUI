@@ -10,6 +10,9 @@ pub fn workers() -> usize {
 // callers supply one bounded batch. keep the first job on the calling thread
 // and fall back to it for any worker the os couldn't start
 pub fn map<T: Sync, U: Send>(batch: &[T], work: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    if let [item] = batch {
+        return vec![work(item)];
+    }
     thread::scope(|scope| {
         let jobs: Vec<_> = batch
             .iter()

@@ -456,3 +456,28 @@ test("offscreen wells keep their areas and edits while the canvas is released", 
   assert.equal(app.get("painted.length"), 2);
   assert.equal(app.get("chart.canvas.width"), 0);
 });
+
+test("late project setup and refresh cannot replace a newer folder", async () => {
+  const first = deferred();
+  const refreshed = deferred();
+  const app = loadApp((cmd, { path }) => {
+    if (cmd === "refresh_project") return refreshed.promise;
+    if (path === "/first") return first.promise;
+    return Promise.resolve({ path, setup: [], name: "second", canRun: true });
+  });
+  app.evaluate(`
+    project = { path: "/initial" };
+    const paths = ["/first", "/second"];
+    tauri.dialog = { open: async () => paths.shift() };
+    renderProject = (summary) => { project = summary; };
+    addActivity = () => {};
+    showToast = (error) => { throw new Error(error); };
+  `);
+  const pending = app.get("refreshProject")();
+  const old = app.get("chooseProject")();
+  await app.get("chooseProject")();
+  first.resolve({ path: "/first", setup: [], canRun: true });
+  refreshed.resolve({ path: "/initial", setup: [] });
+  await Promise.all([old, pending]);
+  assert.equal(app.get("project.path"), "/second");
+});

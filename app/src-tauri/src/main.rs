@@ -1,6 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../../../src/file_revision.rs"]
+mod file_revision;
+#[path = "../../../src/parallel.rs"]
+mod parallel;
+mod plot_index;
 mod project_setup;
+
+use plot_index::PlotCache;
 #[path = "../../../src/samples.rs"]
 mod samples;
 
@@ -207,28 +214,6 @@ struct BinReader<'a> {
 }
 
 impl<'a> BinReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            value_bytes: 4,
-        }
-    }
-
-    // older plots start with the transition count and store f32 pairs
-    fn header(&mut self) -> Result<u16, String> {
-        let count = self.u16()?;
-        if count != 0 {
-            return Ok(count);
-        }
-        let version = self.u16()?;
-        if version != 2 {
-            return Err(format!("unsupported plot version {version}"));
-        }
-        self.value_bytes = 8;
-        self.u16()
-    }
-
     fn take(&mut self, len: usize) -> Result<&'a [u8], String> {
         let end = self
             .pos
@@ -240,10 +225,6 @@ impl<'a> BinReader<'a> {
         let slice = &self.data[self.pos..end];
         self.pos = end;
         Ok(slice)
-    }
-
-    fn skip(&mut self, len: usize) -> Result<(), String> {
-        self.take(len).map(|_| ())
     }
 
     fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
@@ -1130,39 +1111,8 @@ fn sample_id_from_plot(path: &Path) -> String {
         .to_string()
 }
 
-// skips windows for transitions that are not being rendered
-fn skip_windows(reader: &mut BinReader<'_>) -> Result<(), String> {
-    let window_count = reader.u16()?;
-    for _ in 0..window_count {
-        let _ = reader.string()?;
-        reader.skip(8)?;
-    }
-    Ok(())
-}
-
-// skips a full transition block in the binary plot file
-fn skip_transition(reader: &mut BinReader<'_>) -> Result<(), String> {
-    let point_count = reader.u32()? as usize;
-    reader.skip(
-        point_count
-            .checked_mul(2 * reader.value_bytes)
-            .ok_or_else(|| "the visualizer data file is too large".to_string())?,
-    )?;
-    skip_windows(reader)
-}
-
-// reads the transition names stored in a plot binary
-fn transition_names(path: &Path) -> Result<Vec<String>, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let mut reader = BinReader::new(&bytes);
-    let transition_count = reader.header()?;
-    let mut names = Vec::with_capacity(usize::from(transition_count));
-    for _ in 0..transition_count {
-        let name = reader.string()?;
-        names.push(name);
-        skip_transition(&mut reader)?;
-    }
-    Ok(names)
+fn transition_names(path: &Path, cache: &PlotCache) -> Result<Vec<String>, String> {
+    cache.names(path).map_err(|e| e.to_string())
 }
 
 // converts raw 1-based worker indices into a renderable integration window
@@ -1204,53 +1154,49 @@ fn parse_window(
 
 fn parse_selected_transition(
     path: &Path,
-    transition: &str,
+    name: &str,
     sample_list: &SampleList,
+    cache: &PlotCache,
 ) -> Result<Option<VisualizerSample>, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let mut reader = BinReader::new(&bytes);
-    let transition_count = reader.header()?;
-    for _ in 0..transition_count {
-        let name = reader.string()?;
-        if name != transition {
-            skip_transition(&mut reader)?;
-            continue;
+    let Some((bytes, value_bytes)) = cache.select(path, name).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mut reader = BinReader {
+        data: &bytes,
+        pos: 0,
+        value_bytes,
+    };
+    let point_count = reader.u32()? as usize;
+    let mut points = Vec::with_capacity(point_count.min(bytes.len() / (2 * reader.value_bytes)));
+    for _ in 0..point_count {
+        let rt = reader.number()?;
+        let intensity = reader.number()?;
+        if !rt.is_finite() || !intensity.is_finite() {
+            return Err(format!("{name} has a non-finite scan value"));
         }
-
-        let point_count = reader.u32()? as usize;
-        let mut points =
-            Vec::with_capacity(point_count.min(bytes.len() / (2 * reader.value_bytes)));
-        for _ in 0..point_count {
-            let rt = reader.number()?;
-            let intensity = reader.number()?;
-            if !rt.is_finite() || !intensity.is_finite() {
-                return Err(format!("{name} has a non-finite scan value"));
-            }
-            points.push(VisualizerPoint { rt, intensity });
-        }
-        let sample_id = sample_id_from_plot(path);
-        let window_count = reader.u16()?;
-        let mut wells = Vec::with_capacity(usize::from(window_count));
-        for _ in 0..window_count {
-            let label = reader.string()?;
-            let start = reader.u32()?;
-            let end = reader.u32()?;
-            if start == 0 || end < start || end as usize > points.len() {
-                return Err(format!("{name} has invalid scan bounds for {label}"));
-            }
-            let name = sample_list
-                .get(&sample_id, &label)
-                .map(|row| row.name.clone());
-            wells.push(parse_window(&points, label, name, start, end));
-        }
-        return Ok(Some(VisualizerSample {
-            display_name: sample_display_name(&sample_id),
-            sample_id,
-            points,
-            wells,
-        }));
+        points.push(VisualizerPoint { rt, intensity });
     }
-    Ok(None)
+    let sample_id = sample_id_from_plot(path);
+    let window_count = reader.u16()?;
+    let mut wells = Vec::with_capacity(usize::from(window_count));
+    for _ in 0..window_count {
+        let label = reader.string()?;
+        let start = reader.u32()?;
+        let end = reader.u32()?;
+        if start == 0 || end < start || end as usize > points.len() {
+            return Err(format!("{name} has invalid scan bounds for {label}"));
+        }
+        let name = sample_list
+            .get(&sample_id, &label)
+            .map(|row| row.name.clone());
+        wells.push(parse_window(&points, label, name, start, end));
+    }
+    Ok(Some(VisualizerSample {
+        display_name: sample_display_name(&sample_id),
+        sample_id,
+        points,
+        wells,
+    }))
 }
 
 // validates a dataset and summarizes its outputs
@@ -1376,15 +1322,32 @@ fn open_sling() -> Result<(), String> {
         .map_err(|error| format!("the SLING website could not be opened: {error}"))
 }
 
+// keep project setup, spreadsheet parsing and disk reads off the webview thread
+async fn background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 // returns transition names for the selector
-fn visualizer_list_transitions(project_path: String) -> Result<Vec<String>, String> {
+async fn visualizer_list_transitions(
+    project_path: String,
+    cache: State<'_, PlotCache>,
+) -> Result<Vec<String>, String> {
+    let cache = cache.inner().clone();
+    background(move || list_transitions(project_path, &cache)).await
+}
+
+fn list_transitions(project_path: String, cache: &PlotCache) -> Result<Vec<String>, String> {
     let project = PathBuf::from(project_path);
     let first = plot_files(&project)?
         .into_iter()
         .next()
         .ok_or_else(|| "no EchoMSkit plot data was found in misc".to_string())?;
-    transition_names(&first)
+    transition_names(&first, cache)
 }
 
 #[tauri::command]
@@ -1402,9 +1365,19 @@ fn visualizer_sample_names(
 
 #[tauri::command]
 // reads one transition from every plot binary
-fn visualizer_transition(
+async fn visualizer_transition(
     project_path: String,
     transition: String,
+    cache: State<'_, PlotCache>,
+) -> Result<VisualizerTransitionData, String> {
+    let cache = cache.inner().clone();
+    background(move || load_transition(project_path, transition, &cache)).await
+}
+
+fn load_transition(
+    project_path: String,
+    transition: String,
+    cache: &PlotCache,
 ) -> Result<VisualizerTransitionData, String> {
     if transition.trim().is_empty() {
         return Err("select a transition before rendering".to_string());
@@ -1418,8 +1391,18 @@ fn visualizer_transition(
     let mut transition_seen = false;
     let sample_list = SampleList::read(&project)?.unwrap_or_default();
 
-    for path in plot_files(&project)? {
-        if let Some(sample) = parse_selected_transition(&path, &transition, &sample_list)? {
+    let files = plot_files(&project)?;
+    let readers = if files.len() == 1 {
+        1
+    } else {
+        parallel::workers().min(4)
+    };
+    for batch in files.chunks(readers) {
+        let results = parallel::map(batch, |path| {
+            parse_selected_transition(path, &transition, &sample_list, cache)
+        });
+        for result in results {
+            let Some(sample) = result? else { continue };
             transition_seen = true;
             if !sample.wells.is_empty() {
                 for point in &sample.points {
@@ -1525,10 +1508,14 @@ fn data_editor_read(project_path: String, kind: String) -> Result<DataEditorCont
 
 #[tauri::command]
 // stage the chosen worklist in the editor. save still makes the usual backup
-fn data_editor_import_worklist(
+async fn data_editor_import_worklist(
     project_path: String,
     path: String,
 ) -> Result<DataEditorContent, String> {
+    background(move || import_worklist(project_path, path)).await
+}
+
+fn import_worklist(project_path: String, path: String) -> Result<DataEditorContent, String> {
     let project = Path::new(&project_path);
     let (headers, rows) = project_setup::read_worklist(Path::new(&path))?;
     let ids = SampleList::from_table(&headers, &rows)?;
@@ -1843,7 +1830,11 @@ async fn visualizer_save_bounds(
 
 #[tauri::command]
 // loads remembered project state on startup
-fn load_startup_state(app: AppHandle) -> StartupState {
+async fn load_startup_state(app: AppHandle) -> Result<StartupState, String> {
+    background(move || Ok(startup_state(app))).await
+}
+
+fn startup_state(app: AppHandle) -> StartupState {
     let settings = read_settings(&app);
     let remembered = settings.as_ref().and_then(|settings| {
         (!settings.last_project.is_empty()).then(|| PathBuf::from(&settings.last_project))
@@ -1864,23 +1855,23 @@ fn load_startup_state(app: AppHandle) -> StartupState {
 
 #[tauri::command]
 // selects and remembers a project folder
-fn select_project(app: AppHandle, path: String) -> Result<ProjectSummary, String> {
+async fn select_project(app: AppHandle, path: String) -> Result<ProjectSummary, String> {
     let project = PathBuf::from(path);
     if !project.is_dir() {
         return Err("the selected project folder does not exist".to_string());
     }
     save_project(&app, &project)?;
-    Ok(scan_project(&project))
+    background(move || Ok(scan_project(&project))).await
 }
 
 #[tauri::command]
 // refreshes project state without changing settings
-fn refresh_project(path: String) -> Result<ProjectSummary, String> {
+async fn refresh_project(path: String) -> Result<ProjectSummary, String> {
     let project = PathBuf::from(path);
     if !project.is_dir() {
         return Err("the selected project folder does not exist".to_string());
     }
-    Ok(scan_project(&project))
+    background(move || Ok(scan_project(&project))).await
 }
 
 // sets up a raw export before inspecting it, so a fresh folder is ready to run
@@ -2082,6 +2073,7 @@ async fn run_all(
 fn main() {
     tauri::Builder::default()
         .manage(RunState(AtomicBool::new(false)))
+        .manage(PlotCache::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             load_startup_state,
@@ -2343,15 +2335,21 @@ mod tests {
         let ids = SampleList::default();
         for end in 0..bytes.len() {
             fs::write(&path, &bytes[..end]).unwrap();
-            assert!(transition_names(&path).is_err(), "accepted {end} bytes");
             assert!(
-                parse_selected_transition(&path, "Cer", &ids).is_err(),
+                transition_names(&path, &PlotCache::default()).is_err(),
+                "accepted {end} bytes"
+            );
+            assert!(
+                parse_selected_transition(&path, "Cer", &ids, &PlotCache::default()).is_err(),
                 "accepted {end} bytes"
             );
         }
         fs::write(&path, bytes).unwrap();
-        assert_eq!(transition_names(&path).unwrap(), ["Cer"]);
-        let sample = parse_selected_transition(&path, "Cer", &ids)
+        assert_eq!(
+            transition_names(&path, &PlotCache::default()).unwrap(),
+            ["Cer"]
+        );
+        let sample = parse_selected_transition(&path, "Cer", &ids, &PlotCache::default())
             .unwrap()
             .unwrap();
         assert_eq!(sample.sample_id, "run.wiff");
@@ -2364,10 +2362,62 @@ mod tests {
         assert_eq!((well.rt_start, well.apex_rt, well.rt_end), (1.0, 1.5, 2.0));
         assert_eq!((well.height, well.area), (30.0, 1200.0));
         assert!(
-            parse_selected_transition(&path, "missing", &ids)
+            parse_selected_transition(&path, "missing", &ids, &PlotCache::default())
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cached_offsets_follow_rewrites_even_with_the_same_length_and_mtime() {
+        let project = TestProject::new("plot_replaced");
+        let path = project.0.join("plot_run.wiff.bin");
+        let cache = PlotCache::default();
+        let mut bytes = plot_fixture();
+        fs::write(&path, &bytes).unwrap();
+        let old_time = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(transition_names(&path, &cache).unwrap(), ["Cer"]);
+        bytes[2..5].copy_from_slice(b"TAG");
+        fs::write(&path, &bytes).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(transition_names(&path, &cache).unwrap(), ["TAG"]);
+        assert!(cache.select(&path, "Cer").unwrap().is_none());
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(cache.select(&path, "TAG").is_err());
+    }
+
+    #[test]
+    fn duplicate_names_keep_the_first_trace_and_parallel_files_keep_their_order() {
+        let project = TestProject::new("plot_repeated");
+        let misc = project.0.join("misc");
+        fs::create_dir(&misc).unwrap();
+        let cache = PlotCache::default();
+        let mut bytes = plot_fixture();
+        bytes[..2].copy_from_slice(&2_u16.to_le_bytes());
+        let mut second = plot_fixture();
+        second[14..18].copy_from_slice(&99_f32.to_le_bytes());
+        bytes.extend_from_slice(&second[2..]);
+        for name in ["b", "c", "e", "d", "a"] {
+            fs::write(misc.join(format!("plot_{name}.wiff.bin")), &bytes).unwrap();
+        }
+        let root = project.0.display().to_string();
+        assert_eq!(
+            list_transitions(root.clone(), &cache).unwrap(),
+            ["Cer", "Cer"]
+        );
+        let view = load_transition(root, "Cer".to_string(), &cache).unwrap();
+        assert!(view.samples.iter().all(|s| s.points[0].intensity == 10.0));
+        let order: Vec<_> = view
+            .samples
+            .iter()
+            .map(|s| s.display_name.as_str())
+            .collect();
+        assert_eq!(order, ["a", "b", "c", "d", "e"]);
     }
 
     #[test]
@@ -2389,15 +2439,19 @@ mod tests {
             bytes.extend(2_u32.to_le_bytes());
         }
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(transition_names(&path).unwrap(), ["A", "B"]);
-        let sample = parse_selected_transition(&path, "B", &SampleList::default())
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            transition_names(&path, &PlotCache::default()).unwrap(),
+            ["A", "B"]
+        );
+        let sample =
+            parse_selected_transition(&path, "B", &SampleList::default(), &PlotCache::default())
+                .unwrap()
+                .unwrap();
         assert_eq!(sample.points[1].rt, 100.000002);
         assert!((sample.wells[0].area - 60.0000075).abs() < 1e-6);
         bytes[2] = 3;
         fs::write(&path, bytes).unwrap();
-        assert!(transition_names(&path).is_err());
+        assert!(transition_names(&path, &PlotCache::default()).is_err());
     }
 
     #[test]
@@ -2421,7 +2475,8 @@ mod tests {
         }
         let path = misc.join("plot_run.wiff.bin");
         fs::write(&path, &bytes).unwrap();
-        let load = || visualizer_transition(project.0.display().to_string(), "Cer".into());
+        let cache = PlotCache::default();
+        let load = || load_transition(project.0.display().to_string(), "Cer".into(), &cache);
         let data = load().unwrap();
         assert_eq!(data.well_count, 3);
         let wells = &data.samples[0].wells;
@@ -2452,8 +2507,11 @@ mod tests {
         bytes.extend_from_slice(b"Cer\0");
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&path, bytes).unwrap();
-        assert!(transition_names(&path).is_err());
-        assert!(parse_selected_transition(&path, "Cer", &SampleList::default()).is_err());
+        assert!(transition_names(&path, &PlotCache::default()).is_err());
+        assert!(
+            parse_selected_transition(&path, "Cer", &SampleList::default(), &PlotCache::default())
+                .is_err()
+        );
     }
 
     #[test]
@@ -2553,8 +2611,7 @@ mod tests {
         let root = project.0.to_string_lossy().into_owned();
         let live = project.0.join(DEFAULT_SAMPLE_LIST);
         let source = project.0.join("names.csv");
-        let preview =
-            || data_editor_import_worklist(root.clone(), source.to_string_lossy().into_owned());
+        let preview = || import_worklist(root.clone(), source.to_string_lossy().into_owned());
         let original = "File,Index,Sample_ID\ntest,1,old\n";
         fs::write(&live, original).unwrap();
         fs::write(

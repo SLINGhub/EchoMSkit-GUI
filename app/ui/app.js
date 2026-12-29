@@ -91,6 +91,7 @@ const elements = {
 };
 
 let project = null;
+let projectLoadToken = 0;
 let running = false;
 let runFailed = false;
 const visualizer = {
@@ -329,6 +330,7 @@ async function chooseProject() {
     return;
   }
 
+  let token = projectLoadToken;
   try {
     const path = await tauri.dialog.open({
       directory: true,
@@ -336,7 +338,9 @@ async function chooseProject() {
       title: "Choose an EchoMSkit project folder",
     });
     if (!path) return;
+    token = ++projectLoadToken;
     const summary = await invoke("select_project", { path });
+    if (token !== projectLoadToken) return;
     renderProject(summary);
     addActivity(`Selected ${summary.name}.`);
     logSetup(summary);
@@ -347,7 +351,7 @@ async function chooseProject() {
       showToast("The project was selected, but some required files are missing.", "error");
     }
   } catch (error) {
-    showToast(String(error), "error");
+    if (token === projectLoadToken) showToast(String(error), "error");
   }
 }
 
@@ -358,7 +362,9 @@ async function refreshProject() {
     renderProject({ ...project });
     return;
   }
-  const summary = await invoke("refresh_project", { path: project.path });
+  const current = project;
+  const summary = await invoke("refresh_project", { path: current.path });
+  if (project !== current) return;
   renderProject(summary);
   logSetup(summary);
 }
@@ -3243,6 +3249,7 @@ async function bootstrap() {
 
   try {
     const state = await invoke("load_startup_state");
+    if (projectLoadToken) return;
     if (state.theme === "light" || state.theme === "dark") {
       document.documentElement.dataset.theme = state.theme;
       updateThemeToggle();
@@ -3258,6 +3265,7 @@ async function bootstrap() {
       elements.projectModal.classList.remove("hidden");
     }
   } catch (error) {
+    if (projectLoadToken) return;
     elements.projectModal.classList.remove("hidden");
     showToast(String(error), "error");
   }
