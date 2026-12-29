@@ -1336,7 +1336,8 @@ footer a:hover {
 }
 
 .data-editor-table {
-  width: max-content;
+  /* let the fixed layout use the sum of the header widths */
+  width: 0;
   min-width: 0;
   border-collapse: separate;
   border-spacing: 0;
@@ -1346,9 +1347,6 @@ footer a:hover {
 
 .data-editor-table th,
 .data-editor-table td {
-  width: 154px;
-  min-width: 154px;
-  max-width: 154px;
   padding: 0;
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
@@ -1362,15 +1360,39 @@ footer a:hover {
   z-index: 1;
 }
 
-.data-editor-table th {
+.data-editor-table thead th {
   position: sticky;
   z-index: 2;
   top: 0;
   background: color-mix(in srgb, var(--blue-soft) 70%, var(--surface));
 }
 
-.data-editor-table th:first-child {
+.data-editor-table thead th:first-child {
   z-index: 3;
+}
+
+.column-resize {
+  position: absolute;
+  inset: 0 -1px 0 auto;
+  width: 10px;
+  display: grid;
+  place-items: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.column-resize::after {
+  content: "";
+  width: 2px;
+  height: 14px;
+  border-radius: 1px;
+  background: var(--line-strong);
+}
+
+.column-resize:is(:hover, :focus-visible, .dragging)::after {
+  background: var(--blue);
+  height: 100%;
 }
 
 .data-editor-table input {

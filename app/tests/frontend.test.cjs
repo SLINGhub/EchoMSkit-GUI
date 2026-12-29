@@ -314,6 +314,47 @@ test("worklist names update in place without changing acquisition keys or edits"
   assert.equal(app.get("visualizer.pendingSave.kind"), "reference");
 });
 
+test("column drags respect zoom, remember each table separately and leave edits alone", () => {
+  const app = loadApp();
+  const widths = new Map();
+  app.context.localStorage = {
+    getItem: key => widths.get(key),
+    setItem: (key, value) => widths.set(key, value),
+  };
+  function column(kind, index) {
+    app.get("dataEditor").current = { kind };
+    const events = {};
+    app.context.document.createElement = () => ({
+      ...element(),
+      addEventListener(name, fn) { events[name] = fn; },
+      setPointerCapture() {},
+    });
+    const cell = { ...element(), cellIndex: index, getBoundingClientRect: () => ({ width: 231 }) };
+    app.get("addColumnResizeHandle")(cell);
+    return { events, style: cell.style };
+  }
+  const { events, style } = column("sampleList", 2);
+  const pointer = { button: 0, pointerId: 7, clientX: 300, preventDefault() {} };
+  events.pointerdown(pointer);
+  events.pointermove({ ...pointer, clientX: 450 });
+  assert.equal(style.width, "254px");
+  assert.equal(widths.size, 0);
+  events.lostpointercapture(pointer);
+  assert.equal(app.get("dataEditor.dirty"), false);
+  assert.equal(column("transition", 2).style.width, "154px");
+  assert.equal(column("sampleList", 1).style.width, "154px");
+  const reopened = column("sampleList", 2);
+  assert.equal(reopened.style.width, "254px");
+  app.get("dataEditor").dirty = true;
+  reopened.events.pointerdown(pointer);
+  reopened.events.pointermove({ ...pointer, clientX: 0 });
+  assert.equal(reopened.style.width, "56px");
+  reopened.events.pointercancel(pointer);
+  reopened.events.lostpointercapture(pointer);
+  assert.equal(reopened.style.width, "254px");
+  assert.equal(app.get("dataEditor.dirty"), true);
+});
+
 test("a late worklist preview cannot replace another editor file", async () => {
   const pending = deferred();
   const app = loadApp(() => pending.promise);

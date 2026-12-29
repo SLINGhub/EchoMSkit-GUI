@@ -472,6 +472,99 @@ function markDataEditorDirty() {
   dataEditorStatus("Unsaved changes");
 }
 
+// measure the live inputs so auto-fit includes unsaved edits
+function fittedColumnWidth(header) {
+  const context = document.createElement("canvas").getContext("2d");
+  const index = header.cellIndex;
+  const rows = header.closest("table").rows;
+  let width = 0;
+  for (let i = 0; i < rows.length; i += 1) {
+    const input = rows[i].cells[index].firstElementChild;
+    if (i < 2) {
+      const style = getComputedStyle(input);
+      context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    }
+    width = Math.max(width, context.measureText(input.value).width);
+  }
+  return Math.ceil(width) + 24;
+}
+
+// fixed table layout takes each column's width from its header
+function addColumnResizeHandle(header) {
+  const handle = document.createElement("span");
+  const key = `echomskit-column-${dataEditor.current.kind}-${header.cellIndex}`;
+  const min = 56;
+  const max = 2048;
+  let width = 154;
+  let drag = null;
+  handle.className = "column-resize";
+  handle.tabIndex = 0;
+  handle.title = "Drag to resize · Double-click to fit";
+  handle.setAttribute("role", "separator");
+  handle.setAttribute("aria-label", `Resize column ${header.cellIndex}`);
+  handle.setAttribute("aria-orientation", "vertical");
+  handle.setAttribute("aria-valuemin", min);
+  handle.setAttribute("aria-valuemax", max);
+
+  function resize(value) {
+    width = Math.max(min, Math.min(max, Math.round(value)));
+    header.style.width = `${width}px`;
+    handle.setAttribute("aria-valuenow", width);
+  }
+  function remember() {
+    try {
+      localStorage.setItem(key, String(width));
+    } catch {
+      // resizing still works without preference storage
+    }
+  }
+
+  try {
+    const saved = Number(localStorage.getItem(key));
+    if (saved >= min && saved <= max) width = saved;
+  } catch {
+    // use the default width
+  }
+  resize(width);
+
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    handle.setPointerCapture(event.pointerId);
+    // pointer coordinates include the GUI zoom, stored widths don't
+    const scale = header.getBoundingClientRect().width / width;
+    drag = { id: event.pointerId, x: event.clientX, width, scale };
+    handle.classList.add("dragging");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (drag?.id !== event.pointerId) return;
+    resize(drag.width + (event.clientX - drag.x) / drag.scale);
+  });
+  handle.addEventListener("pointercancel", (event) => {
+    if (drag?.id === event.pointerId) resize(drag.width);
+  });
+  handle.addEventListener("lostpointercapture", (event) => {
+    if (drag?.id !== event.pointerId) return;
+    if (width !== drag.width) remember();
+    drag = null;
+    handle.classList.remove("dragging");
+  });
+  handle.addEventListener("dblclick", () => {
+    resize(fittedColumnWidth(header));
+    remember();
+  });
+  handle.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") resize(width - 10);
+    else if (event.key === "ArrowRight") resize(width + 10);
+    else if (event.key === "Enter") resize(fittedColumnWidth(header));
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    remember();
+  });
+  header.append(handle);
+}
+
 // keeps the live inputs in place when the table grows
 function appendEditorCell(row, value, tag = "td") {
   const cell = document.createElement(tag);
@@ -481,6 +574,7 @@ function appendEditorCell(row, value, tag = "td") {
   input.disabled = Boolean(dataEditor.viewingBackup);
   cell.append(input);
   row.append(cell);
+  if (tag === "th") addColumnResizeHandle(cell);
 }
 
 function appendEditorRow(body, columns, values = [], index = body.rows.length) {
