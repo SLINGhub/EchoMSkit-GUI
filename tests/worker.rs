@@ -286,6 +286,76 @@ fn detected_windows_feed_area_calculation() {
 }
 
 #[test]
+fn adjacent_ejections_share_the_baseline_scan_without_counting_a_ramp_twice() {
+    let project = Project::new();
+    // the common boundary rounds to opposite sides of the two experiment times
+    project.write_wiff(&Fixture {
+        cycles: 40,
+        wells: "A1, A2, A3, A4",
+        plateaus: &[(6, 1000.0), (13, 1000.0), (20, 1000.0), (27, 1000.0)],
+        ..Fixture::default()
+    });
+    project.succeed("1");
+    project.succeed("2only");
+    let rows = csv::Reader::from_path(project.0.join("long.csv"))
+        .unwrap()
+        .into_records()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for row in rows {
+        let height = row[7].parse::<f64>().unwrap();
+        assert_eq!(height, if &row[1] == "Frag" { 20.0 } else { 4.0 });
+        assert_eq!(row[6].parse::<f64>().unwrap(), 6.0 * height, "{row:?}");
+    }
+}
+
+#[test]
+fn regular_ejections_align_per_experiment_and_keep_manual_edits() {
+    let project = Project::new();
+    project.write_wiff(&Fixture {
+        cycles: 40,
+        wells: "A1, A2, A3",
+        plateaus: &[(6, 1000.0), (16, 1000.0), (26, 1000.0)],
+        ..Fixture::default()
+    });
+    let integrate = || {
+        project.succeed("1");
+        project.succeed("2only");
+        project.read("long.csv")
+    };
+    let original = integrate();
+    // each experiment gets its own scan just before the rise and after the fall
+    assert!(
+        original.contains("Frag,1 A1,0.085,0.202,0.185,120.0,20.0"),
+        "{original}"
+    );
+    assert!(
+        original.contains("Precursor,1 A1,0.083,0.200,0.183,24.0,4.0"),
+        "{original}"
+    );
+
+    let detected = project.read("acq_time.csv");
+    let middle = detected.lines().find(|r| r.starts_with("2 A2,")).unwrap();
+    project.write(
+        "acq_time.csv",
+        &detected.replace(middle, "2 A2,0.285,0.335"),
+    );
+    let edited = integrate();
+    assert!(
+        edited.contains("Frag,2 A2,0.285,0.335,0.335,60.0,20.0"),
+        "{edited}"
+    );
+    for (before, after) in original.lines().zip(edited.lines()) {
+        if !before.contains(",2 A2,") {
+            assert_eq!(after, before);
+        }
+    }
+    project.write("acq_time.csv", &detected);
+    assert_eq!(integrate(), original);
+}
+
+#[test]
 fn rerun_keeps_edited_windows_until_duration_changes() {
     let project = Project::with_run();
     let edited = "# sample_duration = 6\nrun.wiff,,\n1 A1,0.050,0.170\n";

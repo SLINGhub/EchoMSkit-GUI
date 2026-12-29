@@ -228,6 +228,17 @@ fn plot_bounds(
                 previous.last = previous.last.min(first.max(previous.first));
             } else if split.is_some() {
                 first = first.max(previous.last.min(last));
+            } else if previous.last > first && windows[i - 1].2 <= *beg {
+                // separate windows can round outwards onto the same segment.
+                // share its lower scan, or the closer one on a flat trace
+                let left = xic[first];
+                let right = xic[previous.last];
+                let mid = (f64::from(windows[i - 1].2) + f64::from(*beg)) / 2.0;
+                if left.1 < right.1 || (left.1 == right.1 && mid - left.0 <= right.0 - mid) {
+                    previous.last = first;
+                } else {
+                    first = previous.last;
+                }
             }
         }
         // keep one zero immediately before and after the signal. a completely
@@ -522,6 +533,19 @@ mod tests {
         assert_eq!(bounds([3., 1., 4., 5., 8., 4., 1., 2., 10.]), result(1, 6));
         assert_eq!(bounds([1., 1., 4., 5., 8., 5., 4., 3., 2.]), result(0, 8));
         assert_eq!(bounds([0.; 9]), result(0, 7));
+    }
+
+    #[test]
+    fn only_disjoint_windows_share_a_scan_when_rounding_outwards() {
+        let xic = [(0., 0.), (1., 1.), (2., 1.), (3., 0.)];
+        let edges = |end, beg| {
+            let windows = [("1".into(), 0., end), ("2".into(), beg, 3.)];
+            let pair = plot_bounds(&xic, &windows, &[]);
+            (pair[0].last, pair[1].first)
+        };
+        assert_eq!(edges(1.1, 1.2), (1, 1));
+        assert_eq!(edges(1.8, 1.8), (2, 2));
+        assert_eq!(edges(1.8, 1.1), (2, 1));
     }
 
     #[test]
