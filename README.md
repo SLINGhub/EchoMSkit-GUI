@@ -45,6 +45,8 @@ The results use the worklist name in `sample` and the original acquisition in `F
 
 The visualizer keeps every detected ejection in acquisition order, including zero-area and zero-height wells. **Plot settings → Data points** switches between **Large** (default) and **Small** without changing integration bounds. The app remembers the setting. PDF plots use the sample names from the results CSV.
 
+Saving or restoring bounds recalculates areas from the full-precision traces in `misc/` when available. The GUI keeps a small fingerprint per acquisition in its local app cache. It checks both raw files’ identities, sizes and change times, the extraction targets and widths, and the plot contents. If a check fails or the plot uses an older format, EchoMSkit extracts fresh traces from the raw files. A full run always reads the raw scans.
+
 ## Command line
 
 ```bash
