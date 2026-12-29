@@ -41,6 +41,7 @@ const elements = {
   visualizerRtStart: document.querySelector("#visualizer-rt-start"),
   visualizerRtEnd: document.querySelector("#visualizer-rt-end"),
   visualizerIntensity: document.querySelector("#visualizer-intensity"),
+  visualizerPointSize: document.querySelector("#visualizer-point-size"),
   visualizerSave: document.querySelector("#visualizer-save"),
   visualizerOverwriteBackup: document.querySelector("#visualizer-overwrite-backup"),
   visualizerApplyReferences: document.querySelector("#visualizer-apply-references"),
@@ -2370,6 +2371,39 @@ function roundedRect(ctx, x, y, width, height, radius = 5) {
   ctx.closePath();
 }
 
+// the line is clipped to the axes, the dots extend across them so zeros
+// and points at the ends of the trace keep their full circles
+function drawDataPoints(ctx, points, start, end, x, y, ink, surface) {
+  const large = elements.visualizerPointSize.value !== "small";
+  const radius = large ? 3.1 : 1.45;
+  const stride = Math.max(1, Math.ceil((end - start) / 420));
+  ctx.beginPath();
+  for (let i = start; i < end; i += stride) {
+    const px = x(points[i].rt);
+    const py = y(points[i].intensity);
+    ctx.moveTo(px + radius, py);
+    ctx.arc(px, py, radius, 0, Math.PI * 2);
+  }
+  if (large) {
+    ctx.strokeStyle = surface;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+  ctx.fillStyle = ink;
+  ctx.globalAlpha = large ? 1 : 0.6;
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function changePointSize() {
+  try {
+    localStorage.setItem("echomskit-point-size", elements.visualizerPointSize.value);
+  } catch {
+    // the preference still applies to this session
+  }
+  for (const chart of visualizer.charts) drawChart(chart, chart.hoverIndex);
+}
+
 // paints one chromatogram canvas
 function drawChart(chart, hoverIndex = null, tooltipText = null) {
   const { canvas, sample, well } = chart;
@@ -2492,24 +2526,8 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   ctx.stroke();
-
-  ctx.fillStyle = ink;
-  ctx.globalAlpha = 0.5;
-  const visibleCount = Math.max(0, visibleEnd - visibleStart);
-  const dotEvery = Math.max(1, Math.ceil(visibleCount / 420));
-  let visibleIndex = 0;
-  for (let index = visibleStart; index < visibleEnd; index += 1) {
-    const point = points[index];
-    if (visibleIndex % dotEvery !== 0) {
-      visibleIndex += 1;
-      continue;
-    }
-    visibleIndex += 1;
-    ctx.beginPath();
-    ctx.arc(x(point.rt), y(point.intensity), 1.45, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
+  ctx.restore();
+  drawDataPoints(ctx, points, visibleStart, visibleEnd, x, y, ink, surface);
 
   let tooltip = null;
   if (hoverIndex != null && points[hoverIndex]) {
@@ -2518,13 +2536,14 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
     const py = y(point.intensity);
     if (px >= margins.left && px <= width - margins.right) {
       ctx.strokeStyle = blue;
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(px, margins.top);
       ctx.lineTo(px, margins.top + plotHeight);
       ctx.stroke();
       ctx.fillStyle = blue;
       ctx.beginPath();
-      ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
       ctx.fill();
       tooltip = {
         text: tooltipText ?? `(${formatTooltipPoint(point)})`,
@@ -2533,8 +2552,6 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
       };
     }
   }
-  ctx.restore();
-
   if (chart.shownArea !== integration.area) {
     chart.shownArea = integration.area;
     const area = integration.area > 0 && integration.area < 1
@@ -3061,6 +3078,12 @@ async function bootstrap() {
   });
   elements.visualizerWidth.addEventListener("change", redrawVisualizerCharts);
   elements.visualizerHeight.addEventListener("change", redrawVisualizerCharts);
+  try {
+    elements.visualizerPointSize.value = localStorage.getItem("echomskit-point-size") === "small" ? "small" : "large";
+  } catch {
+    // use the default when storage is unavailable
+  }
+  elements.visualizerPointSize.addEventListener("change", changePointSize);
   elements.visualizerRtStart.addEventListener("change", () => {
     visualizer.rangeManuallySet =
       elements.visualizerRtStart.valueAsNumber > 0 ||

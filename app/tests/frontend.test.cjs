@@ -330,3 +330,42 @@ test("a late worklist preview cannot replace another editor file", async () => {
   assert.equal(app.get("dataEditor.dirty"), false);
   assert.equal(app.get("elements.dataEditorImportWorklist.disabled"), false);
 });
+
+test("large points include the baseline before hover and resize without moving scans", () => {
+  const app = loadApp();
+  const draw = app.get("drawDataPoints");
+  const points = [0, 4, 5, 0].map((intensity, rt) => ({ rt, intensity }));
+  const arcs = [];
+  const ctx = {
+    beginPath() {}, moveTo() {}, fill() {}, stroke() {},
+    arc(x, y, r) { arcs.push([x, y, r]); },
+  };
+  const paint = () => draw(ctx, points, 0, points.length, rt => 10 + rt * 5, i => 20 - i, "black", "white");
+  paint();
+  assert.deepEqual(arcs.map(([x, y]) => [x, y]), [[10, 20], [15, 16], [20, 15], [25, 20]]);
+  const large = arcs.splice(0);
+  app.evaluate('elements.visualizerPointSize.value = "small";');
+  paint();
+  assert.ok(arcs.every(([x, y, r], i) => x === large[i][0] && y === large[i][1] && 2 * r < large[i][2]));
+});
+
+test("point size is a display preference and preserves pending edits mid-render", () => {
+  const app = loadApp();
+  app.evaluate(`
+    let preference;
+    let paints = 0;
+    localStorage = {setItem: (k,v) => { preference = k + "=" + v; }};
+    elements.visualizerPointSize.value = "small";
+    visualizer.charts = [{hasEdit:true, integration:{area:7}, view:{yMax:12}}];
+    visualizer.pendingSave = {kind:"reference"};
+    visualizer.rendering = true;
+    drawChart = () => paints++;
+    changePointSize();
+  `);
+  assert.equal(app.get("preference"), "echomskit-point-size=small");
+  assert.equal(app.get("paints"), 1);
+  assert.equal(app.get("visualizer.charts[0].integration.area"), 7);
+  assert.equal(app.get("visualizer.charts[0].view.yMax"), 12);
+  assert.equal(app.get("visualizer.charts[0].hasEdit"), true);
+  assert.equal(app.get("visualizer.pendingSave.kind"), "reference");
+});

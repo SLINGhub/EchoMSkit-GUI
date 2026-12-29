@@ -818,9 +818,6 @@ html[data-theme="dark"] .activity-header {
   padding-top: 0;
   border-top: 0;
 }
-#visualizer-view .visualizer-range .visualizer-field:last-child {
-  grid-column: 1 / -1;
-}
 .visualizer-backup-actions {
   display: flex;
   flex-wrap: wrap;

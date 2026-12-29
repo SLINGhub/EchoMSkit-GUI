@@ -43,6 +43,8 @@ The results use the worklist name in `sample` and the original acquisition in `F
 - `long.csv` (command line) or `EchoMSkit_results.csv` (GUI) has the window start and end, apex time, area and height per transition and sample. Times are in minutes. Areas use trapezoids in intensity-seconds. Areas and heights retain up to six decimal places.
 - `misc/` holds the chromatogram data used by the GUI visualizer and the PDF plots.
 
+The visualizer keeps every detected ejection in acquisition order, including zero-area and zero-height wells. **Plot settings → Data points** switches between **Large** (default) and **Small** without changing integration bounds. The app remembers the setting. PDF plots use the sample names from the results CSV.
+
 ## Command line
 
 ```bash
