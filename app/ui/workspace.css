@@ -1249,6 +1249,11 @@ html[data-theme="dark"] .activity-header {
 #data-editor-status {
   font-size: 10.5px;
 }
+#data-editor-width-note {
+  margin-right: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .data-editor-actions,
 .data-editor-table-actions {
   gap: 7px;

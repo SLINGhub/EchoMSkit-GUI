@@ -78,6 +78,7 @@ const elements = {
   dataEditorSave: document.querySelector("#data-editor-save"),
   dataEditorClose: document.querySelector("#data-editor-close"),
   dataEditorTableActions: document.querySelector("#data-editor-table-actions"),
+  dataEditorWidthNote: document.querySelector("#data-editor-width-note"),
   dataEditorImportWorklist: document.querySelector("#data-editor-import-worklist"),
   dataEditorAddRow: document.querySelector("#data-editor-add-row"),
   dataEditorAddColumn: document.querySelector("#data-editor-add-column"),
@@ -506,8 +507,11 @@ function renderDataEditorContent(content) {
   renderDataEditorBackups(content.backups);
   elements.dataEditorCurrent.textContent = `${content.file.title} - ${content.file.name}`;
   elements.dataEditorSave.disabled = Boolean(dataEditor.viewingBackup);
+  const widthNote = content.file.kind === "transition" ? content.note : null;
+  elements.dataEditorWidthNote.textContent = widthNote ?? "";
+  elements.dataEditorWidthNote.classList.toggle("hidden", !widthNote);
   dataEditorStatus(
-    dataEditor.viewingBackup ? `Viewing ${dataEditor.viewingBackup}` : (content.note ?? "Ready"),
+    dataEditor.viewingBackup ? `Viewing ${dataEditor.viewingBackup}` : (widthNote ? "Ready" : content.note ?? "Ready"),
   );
   elements.dataEditorBody.replaceChildren();
   elements.dataEditorTableActions.classList.toggle(

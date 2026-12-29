@@ -885,13 +885,21 @@ fn read_data_editor_content_from_path(
         _ => Vec::new(),
     };
     let (headers, rows) = read_csv_table(path, &fallback)?;
+    let note = (kind == "transition").then(|| {
+        let params = project_parameters(project);
+        if let Some(tolerance) = params.as_ref().and_then(|t| t.get("mass_tolerance")) {
+            format!("param.txt overrides every XIC width with ±{tolerance} Da.")
+        } else {
+            "XIC width is the full span. A width of 0.02 Da extracts ±0.01 Da.".to_string()
+        }
+    });
     Ok(DataEditorContent {
         file,
         text: None,
         headers,
         rows,
         backups,
-        note: None,
+        note,
     })
 }
 
@@ -2568,6 +2576,23 @@ mod tests {
             Some("SN0323")
         );
         assert!(read().note.is_none());
+    }
+
+    #[test]
+    fn editor_explains_the_active_width_convention() {
+        let project = TestProject::new("width_note");
+        let note = || {
+            data_editor_read(
+                project.0.to_string_lossy().into_owned(),
+                "transition".into(),
+            )
+            .unwrap()
+            .note
+            .unwrap()
+        };
+        assert!(note().contains("0.02 Da extracts ±0.01 Da"));
+        fs::write(project.0.join("param.txt"), "mass_tolerance = 0.025\n").unwrap();
+        assert!(note().contains("overrides every XIC width with ±0.025 Da"));
     }
 
     #[test]

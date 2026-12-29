@@ -13,6 +13,7 @@ const DEFAULT_HALF_WIDTH: f64 = 0.01;
 pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(MISCDIR)?;
     let t_list = read_assay(&param_t.t_list, param_t.mass_tolerance)?;
+    report_widths(&t_list, param_t.mass_tolerance);
     let samples = SampleList::read(Path::new("."))?;
     if samples.as_ref().is_some_and(SampleList::is_empty) {
         println!("The sample list has no names. Sample names will be blank.");
@@ -317,6 +318,27 @@ struct QQ {
     q3: Option<f64>,
     // ± Da around the target mass
     half_width: f64,
+}
+
+// report the actual extraction limits so a full width isn't mistaken for ± Da
+fn report_widths(transitions: &[QQ], override_da: Option<f64>) {
+    if let Some(da) = override_da {
+        println!("mass_tolerance overrides all XIC widths with ±{da} Da");
+        return;
+    }
+    for (level, ms2) in [("MS1", false), ("MS2", true)] {
+        let mut widths = transitions
+            .iter()
+            .filter(|t| t.q3.is_some() == ms2)
+            .map(|t| t.half_width);
+        let Some(first) = widths.next() else { continue };
+        let (min, max) = widths.fold((first, first), |(lo, hi), w| (lo.min(w), hi.max(w)));
+        if min == max {
+            println!("{level} XIC width {} Da (±{min} Da)", min * 2.0);
+        } else {
+            println!("{level} extraction ranges vary from ±{min} to ±{max} Da");
+        }
+    }
 }
 
 struct Columns {

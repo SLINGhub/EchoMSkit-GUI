@@ -553,7 +553,8 @@ fn xic_width_is_the_full_span_and_weights_both_profile_edges() {
         "Name,Q1,Q3,XIC  Width (Da)\nNarrow,500,100,0.002\nWide,500,100,0.004\nOffset,500,100.000004,0.002\n",
     );
     project.succeed("1");
-    project.succeed("2only");
+    let summary = project.succeed("2only");
+    assert!(summary.contains("MS2 extraction ranges vary from ±0.001 to ±0.002 Da"));
     // at m/z 100 each bin is about 0.002 Da. half of each side bin gives 15, not 20
     let long = project.read("long.csv");
     let heights: Vec<_> = long
@@ -578,7 +579,11 @@ fn mass_tolerance_overrides_transition_widths() {
         "Name,Q1,Q3,XIC Width (Da)\nFrag,500,100.05,0.02\n",
     );
     project.succeed("1");
-    project.succeed("2only");
+    assert!(
+        project
+            .succeed("2only")
+            .contains("MS2 XIC width 0.02 Da (±0.01 Da)")
+    );
     assert!(
         project
             .read("long.csv")
@@ -591,7 +596,11 @@ fn mass_tolerance_overrides_transition_widths() {
         "param.txt",
         "transition_list = 'transitions.csv'\nsample_duration = 6\nmass_tolerance = 0.06\n",
     );
-    project.succeed("2only");
+    assert!(
+        project
+            .succeed("2only")
+            .contains("overrides all XIC widths with ±0.06 Da")
+    );
     let long = project.read("long.csv");
     assert!(
         long.contains("run.wiff,Frag,1 A1,0.043,0.176,0.152,120.0,20.0"),
