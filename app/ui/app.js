@@ -77,6 +77,7 @@ const elements = {
   dataEditorSave: document.querySelector("#data-editor-save"),
   dataEditorClose: document.querySelector("#data-editor-close"),
   dataEditorTableActions: document.querySelector("#data-editor-table-actions"),
+  dataEditorImportWorklist: document.querySelector("#data-editor-import-worklist"),
   dataEditorAddRow: document.querySelector("#data-editor-add-row"),
   dataEditorAddColumn: document.querySelector("#data-editor-add-column"),
   dataEditorBody: document.querySelector("#data-editor-body"),
@@ -109,7 +110,7 @@ const visualizer = {
   rangeManuallySet: false,
 };
 
-const chartMargins = { left: 54, right: 10, top: 18, bottom: 36 };
+const chartMargins = { left: 54, right: 10, top: 39, bottom: 36 };
 const autoShift = {
   points: 64,
   maxShift: 0.22,
@@ -161,7 +162,7 @@ const mockVisualizerData = (() => {
       const endIndex = points.findIndex((point) => point.rt >= center + 0.25);
       return {
         label: `${well + 1} B${sampleIndex + 2}`,
-        sampleId: `SN03${sampleIndex}${well}`,
+        sampleName: `SN03${sampleIndex}${well}`,
         startIndex,
         endIndex,
         rtStart: points[startIndex].rt,
@@ -512,6 +513,7 @@ function renderDataEditorContent(content) {
     "hidden",
     content.file.format !== "csv" || Boolean(dataEditor.viewingBackup),
   );
+  elements.dataEditorImportWorklist.classList.toggle("hidden", content.file.kind !== "sampleList");
 
   if (content.file.format === "text") {
     const textarea = document.createElement("textarea");
@@ -648,6 +650,53 @@ async function openDataEditorBackup(name) {
   }
 }
 
+// preview a worklist in the editor before replacing any saved list
+async function importWorklist() {
+  if (!project || !isDesktop || dataEditor.current?.kind !== "sampleList" || dataEditor.viewingBackup) return;
+  if (dataEditor.dirty) {
+    showToast("Save or refresh your changes before importing a worklist.", "error");
+    return;
+  }
+  const current = dataEditor.content;
+  const projectPath = project.path;
+  elements.dataEditorImportWorklist.disabled = true;
+  try {
+    const path = await tauri.dialog.open({
+      multiple: false,
+      filters: [{ name: "Sample worklist", extensions: ["xlsx", "xlsm", "xls", "csv"] }],
+      title: "Choose a sample worklist",
+    });
+    if (!path) return;
+    const content = await invoke("data_editor_import_worklist", { projectPath, path });
+    if (project?.path !== projectPath || current !== dataEditor.content || dataEditor.dirty) return;
+    renderDataEditorContent(content);
+    dataEditor.dirty = true;
+  } catch (error) {
+    showToast(String(error), "error");
+  } finally {
+    elements.dataEditorImportWorklist.disabled = false;
+  }
+}
+
+async function refreshEditedData(kind) {
+  await refreshProject();
+  if (kind !== "sampleList") {
+    resetVisualizer();
+    return;
+  }
+  dataEditorStatus("Run EchoMSkit to update the results CSV.");
+  const data = visualizer.data;
+  if (!data) return;
+  const windows = data.samples.flatMap((sample) => sample.wells.map((well) => [sample.sampleId, well.label]));
+  const names = await invoke("visualizer_sample_names", { projectPath: project.path, windows });
+  if (data !== visualizer.data) return;
+  let i = 0;
+  for (const sample of data.samples) {
+    for (const well of sample.wells) well.sampleName = names[i++];
+  }
+  for (const chart of visualizer.charts) updateChartHeading(chart);
+}
+
 // saves the current live file
 async function saveDataEditorFile() {
   const input = collectDataEditorInput();
@@ -660,8 +709,7 @@ async function saveDataEditorFile() {
     });
     dataEditor.viewingBackup = "";
     renderDataEditorContent(content);
-    await refreshProject();
-    resetVisualizer();
+    await refreshEditedData(content.file.kind);
     addActivity(`Saved ${content.file.title}.`, "success");
     showToast(`${content.file.title} saved.`);
   } catch (error) {
@@ -693,8 +741,7 @@ async function restoreDataEditorBackup() {
     });
     dataEditor.viewingBackup = "";
     renderDataEditorContent(content);
-    await refreshProject();
-    resetVisualizer();
+    await refreshEditedData(content.file.kind);
     addActivity(`Restored ${backupName}.`, "success");
     showToast("Backup restored.");
   } catch (error) {
@@ -1996,11 +2043,21 @@ function sampleTitle(sample) {
   return sample.displayName || sample.sampleId;
 }
 
-// combines the acquisition and ejection window into the plot title
+// keep the acquisition key separate from the worklist name
 function chartTitle(sample, well) {
-  const sampleId = typeof well.sampleId === "string" ? well.sampleId.trim() : "";
-  const title = `${sampleTitle(sample)} ${well.label}`;
-  return sampleId ? `${title} : ${sampleId}` : title;
+  return [well.label, well.sampleName, sampleTitle(sample)].filter(Boolean).join(" · ");
+}
+
+function updateChartHeading(chart) {
+  const { sample, well, heading } = chart;
+  const title = chartTitle(sample, well);
+  heading.title = title;
+  chart.nameLabel.textContent = well.sampleName || "Unnamed sample";
+  chart.nameLabel.classList.toggle("unnamed", !well.sampleName);
+  chart.canvas.setAttribute("aria-label", title);
+  chart.referenceToggle.setAttribute("aria-label", `select ${title} as a reference plot`);
+  chart.ySlider.setAttribute("aria-label", `adjust y-axis scale for ${title}`);
+  chart.panSlider.setAttribute("aria-label", `pan zoomed graph for ${title}`);
 }
 
 // shows each reference's local start offset
@@ -2262,7 +2319,6 @@ function chartColors() {
       muted: cssColor("--muted"),
       line: cssColor("--line"),
       blue: cssColor("--blue"),
-      green: cssColor("--green"),
       surface: cssColor("--surface"),
       areaOpacity: Number(cssColor("--plot-integration-area-opacity")) || 0.52,
       windowOpacity: Number(cssColor("--plot-integration-window-opacity")) || 0.16,
@@ -2331,7 +2387,7 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
 
-  const { ink, muted, line, blue, green, surface, areaOpacity, windowOpacity } = chartColors();
+  const { ink, muted, line, blue, surface, areaOpacity, windowOpacity } = chartColors();
   const margins = chartMargins;
   const plotWidth = width - margins.left - margins.right;
   const plotHeight = height - margins.top - margins.bottom;
@@ -2479,10 +2535,13 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   }
   ctx.restore();
 
-  ctx.fillStyle = ink;
-  ctx.font = "700 10px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText(chartTitle(sample, well), width / 2, 12);
+  if (chart.shownArea !== integration.area) {
+    chart.shownArea = integration.area;
+    const area = integration.area > 0 && integration.area < 1
+      ? integration.area.toPrecision(3)
+      : Math.round(integration.area).toLocaleString();
+    chart.areaLabel.textContent = `area ${area}`;
+  }
   ctx.fillStyle = muted;
   ctx.font = "10px ui-monospace, Consolas, monospace";
   const axisLabels = chart.axisLabels ?? chartAxisLabels(chart);
@@ -2492,8 +2551,6 @@ function drawChart(chart, hoverIndex = null, tooltipText = null) {
   ctx.fillText(axisLabels.end, width - margins.right, height - 5);
   ctx.fillText("0", margins.left - 4, plotBottom - 2);
   ctx.fillText(`${Math.round(domain.yMax).toLocaleString()}`, margins.left - 4, margins.top + 4);
-  ctx.fillStyle = green;
-  ctx.fillText(`area ${Math.round(integration.area).toLocaleString()}`, width - 10, 12);
   ctx.textAlign = "left";
 
   if (tooltip) {
@@ -2529,11 +2586,21 @@ function createChart(sample, well, index) {
   frame.style.height = `${height}px`;
   const canvas = document.createElement("canvas");
   canvas.className = "visualizer-chart";
+  const heading = document.createElement("div");
+  heading.className = "chart-heading";
+  const nameLabel = document.createElement("strong");
+  const wellLabel = document.createElement("span");
+  wellLabel.className = "chart-well";
+  wellLabel.textContent = well.label;
+  const fileLabel = document.createElement("span");
+  fileLabel.textContent = sampleTitle(sample);
+  const areaLabel = document.createElement("span");
+  areaLabel.className = "chart-area";
+  heading.append(nameLabel, wellLabel, fileLabel, areaLabel);
   const referenceToggle = document.createElement("button");
   referenceToggle.className = "reference-toggle";
   referenceToggle.type = "button";
   referenceToggle.setAttribute("aria-pressed", "false");
-  referenceToggle.setAttribute("aria-label", `select ${chartTitle(sample, well)} as a reference plot`);
   referenceToggle.innerHTML = `
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M5 12.5 10 17l9-10" />
@@ -2547,8 +2614,7 @@ function createChart(sample, well, index) {
   ySlider.step = "1";
   ySlider.value = "0";
   ySlider.title = "adjust the y-axis scale";
-  ySlider.setAttribute("aria-label", `adjust y-axis scale for ${chartTitle(sample, well)}`);
-  frame.append(canvas, referenceToggle, ySlider);
+  frame.append(canvas, heading, referenceToggle, ySlider);
   const panSlider = document.createElement("input");
   panSlider.className = "chart-pan-slider";
   panSlider.type = "range";
@@ -2558,13 +2624,15 @@ function createChart(sample, well, index) {
   panSlider.value = "0";
   panSlider.disabled = true;
   panSlider.title = "pan the zoomed graph left or right";
-  panSlider.setAttribute("aria-label", `pan zoomed graph for ${chartTitle(sample, well)}`);
   shell.append(frame, panSlider);
   elements.visualizerPlots.append(shell);
   const originalIntegration = integrationFromWell(well);
   const chart = {
     shell,
     canvas,
+    heading,
+    nameLabel,
+    areaLabel,
     frame,
     referenceToggle,
     panSlider,
@@ -2586,6 +2654,7 @@ function createChart(sample, well, index) {
     integration: { ...originalIntegration },
     hasEdit: false,
   };
+  updateChartHeading(chart);
   syncChartReferenceState(chart);
   referenceToggle.addEventListener("click", (event) => {
     event.stopPropagation();
@@ -2951,6 +3020,7 @@ async function bootstrap() {
   elements.dataEditorRename.addEventListener("click", renameDataEditorBackup);
   elements.dataEditorDelete.addEventListener("click", deleteDataEditorBackup);
   elements.dataEditorAddRow.addEventListener("click", addDataEditorRow);
+  elements.dataEditorImportWorklist.addEventListener("click", importWorklist);
   elements.dataEditorAddColumn.addEventListener("click", addDataEditorColumn);
   elements.dataEditorBackups.addEventListener("change", () =>
     openDataEditorBackup(elements.dataEditorBackups.value),

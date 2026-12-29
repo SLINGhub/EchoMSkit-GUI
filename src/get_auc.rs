@@ -1,5 +1,6 @@
 use crate::acq_time::{self, Split};
 use crate::common::{Acq, DATA_DIR, Param, read_acq_time};
+use crate::samples::SampleList;
 use crate::wiff::{Acquisition, Target, extract_xics, read_acquisition};
 use std::error::Error;
 use std::io::Write;
@@ -12,6 +13,10 @@ const DEFAULT_HALF_WIDTH: f64 = 0.01;
 pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(MISCDIR)?;
     let t_list = read_assay(&param_t.t_list, param_t.mass_tolerance)?;
+    let samples = SampleList::read(Path::new("."))?;
+    if samples.as_ref().is_some_and(SampleList::is_empty) {
+        println!("The sample list has no names. Sample names will be blank.");
+    }
     let (duration, acq_time) = read_acq_time()?;
     let duration = duration.filter(|&s| s == param_t.sample_duration);
     let dat_l: Vec<_> = acq_time
@@ -20,7 +25,7 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
             parse_auc(acq, &t_list, duration).map_err(|error| format!("{}: {error}", acq.file))
         })
         .collect::<Result<_, _>>()?;
-    write_long(&dat_l, &acq_time, &t_list)?;
+    write_long(&dat_l, &acq_time, &t_list, samples.as_ref())?;
     Ok(())
 }
 
@@ -33,9 +38,14 @@ fn intensity(value: f64) -> String {
     text
 }
 
-fn write_long(dat_l: &[Vec<Vec<RowDat>>], acq_time: &[Acq], t_list: &[QQ]) -> std::io::Result<()> {
+fn write_long(
+    dat_l: &[Vec<Vec<RowDat>>],
+    acq_time: &[Acq],
+    t_list: &[QQ],
+    samples: Option<&SampleList>,
+) -> std::io::Result<()> {
     let mut wtr = csv::WriterBuilder::new().from_path("long.csv")?;
-    wtr.write_record([
+    let mut header = vec![
         "sample",
         "ID",
         "well",
@@ -44,20 +54,44 @@ fn write_long(dat_l: &[Vec<Vec<RowDat>>], acq_time: &[Acq], t_list: &[QQ]) -> st
         "RT at apex",
         "area",
         "height",
-    ])?;
+    ];
+    if samples.is_some() {
+        header.insert(3, "Sample_ID");
+        header.push("File");
+    }
+    wtr.write_record(header)?;
     for (Acq { file, windows }, dat_l_f) in acq_time.iter().zip(dat_l) {
+        let labels: Vec<_> = windows
+            .iter()
+            .map(|(label, _, _)| (label, samples.and_then(|s| s.get(file, label))))
+            .collect();
+        if samples.is_some() {
+            let matched = labels.iter().filter(|(_, sample)| sample.is_some()).count();
+            println!(
+                "{file:?}: matched {matched} of {} sample names",
+                labels.len()
+            );
+        }
         for (qq, dat_l_f_c) in t_list.iter().zip(dat_l_f) {
-            for (dat, (label, _, _)) in dat_l_f_c.iter().zip(windows) {
-                wtr.write_record([
-                    file,
-                    &qq.name,
-                    label,
+            for (dat, (label, sample)) in dat_l_f_c.iter().zip(&labels) {
+                if samples.is_some() {
+                    wtr.write_field(sample.map_or("", |s| s.name.as_str()))?;
+                } else {
+                    wtr.write_field(file)?;
+                }
+                wtr.write_field(&qq.name)?;
+                wtr.write_field(label)?;
+                if samples.is_some() {
+                    wtr.write_field(sample.map_or("", |s| s.id.as_str()))?;
+                }
+                let values = [
                     &format!("{:.3}", dat.beg),
                     &format!("{:.3}", dat.end),
                     &format!("{:.3}", dat.rt),
                     &intensity(dat.auc),
                     &intensity(dat.height),
-                ])?;
+                ];
+                wtr.write_record(values.into_iter().chain(samples.map(|_| file)))?;
             }
         }
     }

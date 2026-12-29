@@ -1060,6 +1060,43 @@ html[data-theme="dark"] .activity-header {
 .visualizer-chart-shell {
   flex: 0 0 auto;
 }
+.chart-heading {
+  position: absolute;
+  inset: 5px 10px auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+  font-size: 10.5px;
+  line-height: 14px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.chart-heading > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.chart-heading strong,
+.chart-well {
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.chart-heading .unnamed {
+  color: var(--muted);
+  font-weight: 400;
+}
+.chart-well,
+.chart-area {
+  text-align: right;
+}
+.chart-area {
+  color: var(--green);
+}
+.chart-y-slider {
+  top: 38px;
+  height: calc(100% - 60px);
+}
 .visualizer-chart {
   border-color: var(--line);
   border-radius: 3px;

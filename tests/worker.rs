@@ -598,3 +598,47 @@ fn mass_tolerance_overrides_transition_widths() {
         "{long}"
     );
 }
+
+#[test]
+fn worklist_names_ids_and_acquisitions_stay_separate_in_the_export() {
+    let project = Project::with_run();
+    project.write(
+        "sample_list.csv",
+        "No.,Sample Name,Filename,Sample_ID,Well\n1,\"First, named\",RUN,custom,A1\n2,Second,run.wiff2,,A2\n",
+    );
+    project.succeed("1");
+    assert!(project.succeed("2only").contains("matched 2 of 2"));
+    let mut reader = csv::Reader::from_path(project.0.join("long.csv")).unwrap();
+    assert_eq!(
+        reader.headers().unwrap().iter().collect::<Vec<_>>(),
+        [
+            "sample",
+            "ID",
+            "well",
+            "Sample_ID",
+            "window start",
+            "window end",
+            "RT at apex",
+            "area",
+            "height",
+            "File"
+        ]
+    );
+    let rows = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), 4);
+    for pair in rows.chunks_exact(2) {
+        assert_eq!(&pair[0][0], "First, named");
+        assert_eq!(&pair[0][3], "custom");
+        assert_eq!(&pair[1][0], "Second");
+        assert_eq!(&pair[1][3], "Second");
+        assert!(pair.iter().all(|row| &row[9] == "run.wiff"));
+    }
+
+    let before = project.read("long.csv");
+    project.write(
+        "sample_list.csv",
+        "No.,Sample Name,Filename\n1,one,run\n1,other,RUN.wiff\n",
+    );
+    assert!(project.fail("2only").contains("conflicting sample names"));
+    assert_eq!(project.read("long.csv"), before);
+}

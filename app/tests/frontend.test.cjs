@@ -279,3 +279,54 @@ test("rendering preserves blank wells, repeated wells and zero-area scans", () =
   assert.equal(app.get("visualizer.charts.length"), 1);
   assert.ok(app.get("initialChartView(visualizer.charts[0].sample, blank).yMax") > 0);
 });
+
+test("worklist names update in place without changing acquisition keys or edits", async () => {
+  const app = loadApp(async (cmd, input) => {
+    assert.equal(cmd, "visualizer_sample_names");
+    assert.equal(input.projectPath, "/run");
+    assert.deepEqual(JSON.parse(JSON.stringify(input.windows)), [
+      ["plate.wiff", "1 L4"], ["plate.wiff", "2 L4:Marker"],
+    ]);
+    return ["A", "B"];
+  });
+  app.evaluate(`
+    project = {path: "/run"};
+    refreshProject = async () => {};
+    const sample = { sampleId: "plate.wiff", displayName: "plate", wells: [
+      {label: "1 L4"}, {label: "2 L4:Marker"},
+    ]};
+    visualizer.data = { samples: [sample] };
+    visualizer.pendingSave = { kind: "reference" };
+    visualizer.charts = sample.wells.map(well => ({
+      sample, well, integration: {rtStart: 2.1}, hasEdit: true,
+      heading: {}, nameLabel: document.createElement("strong"),
+      canvas: document.createElement("canvas"), referenceToggle: document.createElement("button"),
+      ySlider: document.createElement("input"), panSlider: document.createElement("input"),
+    }));
+  `);
+  await app.get("refreshEditedData")("sampleList");
+  assert.equal(app.get("visualizer.charts[0].nameLabel.textContent"), "A");
+  assert.equal(app.get("visualizer.charts[1].heading.title"), "2 L4:Marker · B · plate");
+  assert.equal(app.get("chartReferenceId(sample, sample.wells[1])"), "plate.wiff::2 L4:Marker");
+  assert.equal(app.get("visualizer.charts[1].integration.rtStart"), 2.1);
+  assert.equal(app.get("visualizer.charts[1].hasEdit"), true);
+  assert.equal(app.get("visualizer.pendingSave.kind"), "reference");
+});
+
+test("a late worklist preview cannot replace another editor file", async () => {
+  const pending = deferred();
+  const app = loadApp(() => pending.promise);
+  app.evaluate(`
+    project = {path: "/run"};
+    tauri.dialog = {open: async () => "/chosen.xlsx"};
+    dataEditor.current = {kind: "sampleList"};
+    dataEditor.content = {file: dataEditor.current};
+  `);
+  const request = app.get("importWorklist")();
+  app.evaluate('dataEditor.content = {file: {kind: "transition"}};');
+  pending.resolve({file: { kind: "sampleList" }});
+  await request;
+  assert.equal(app.get("dataEditor.content.file.kind"), "transition");
+  assert.equal(app.get("dataEditor.dirty"), false);
+  assert.equal(app.get("elements.dataEditorImportWorklist.disabled"), false);
+});

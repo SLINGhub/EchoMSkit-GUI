@@ -11,7 +11,7 @@ The tool takes the following as input: (i) SCIEX `.wiff` files with their `.wiff
 ```
 param.txt          settings, see below
 transitions.csv    transition list
-sample_list.csv    optional sample ids for the results table
+sample_list.csv    optional names for individual ejections
 wiff_dir/          acquisitions, each name.wiff next to name.wiff.scan
 ```
 
@@ -29,7 +29,13 @@ The transition list needs a name, Q1 and Q3 column. Columns are matched by heade
 
 `XIC Width (Da)` is the **full width**, as in SCIEX OS. A width of 0.01 extracts ±0.005 Da. For ±0.01 Da on MS1 and ±0.025 Da on MS2, enter 0.02 and 0.05 in the respective rows. A blank width defaults to 0.02. The optional `mass_tolerance` in `param.txt` is a **± tolerance** and overrides every row, so leave it unset for mixed widths.
 
-The sample list has `File`, `Index` and `Sample_ID` columns. `Index` is the ejection number within an acquisition, and a blank `File` applies the row to every acquisition.
+### Sample names
+
+Put one SCIEX worklist (`.xlsx`, `.xlsm`, `.xls` or `.csv` with “worklist” in its name) in the project folder before opening or refreshing it. The GUI creates `sample_list.csv` if a sample list is missing. To choose a file elsewhere or replace an existing list, use **Edit data → Sample list → Import worklist**. Check the matched ejection count, save, then run EchoMSkit to update the CSV. Open plots pick up the names immediately.
+
+The GUI and command line both read `sample_list.csv`. SCIEX columns `No.`, `Sample Name`, `Well`, `Filename` and existing `Index`, `Sample_ID`, `File` lists work. Match by acquisition and one-based ejection number. The well is a cross-check because a well can be ejected repeatedly. A blank file applies to every acquisition unless a file-specific row exists.
+
+The results use the worklist name in `sample` and the original acquisition in `File`. If only a name or ID is supplied, that value fills both `sample` and `Sample_ID`. Unmatched ejections retain their place with empty name fields. Without a sample list, the command line keeps its original eight-column format.
 
 ## Outputs
 

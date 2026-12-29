@@ -1,4 +1,8 @@
-use crate::{DATA_DIR, DEFAULT_TRANSITIONS, find_named_csv, project_file, project_parameters};
+use crate::{
+    DATA_DIR, DEFAULT_SAMPLE_LIST, DEFAULT_TRANSITIONS, SampleList, find_named_csv,
+    find_sample_list, normalized_header, project_file, project_parameters, read_csv_table,
+    write_csv_table,
+};
 use calamine::{Data, Range, Reader, open_workbook_auto};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,11 +17,89 @@ done, for the activity log */
 pub fn prepare(project: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     move_acquisitions(project, &mut notes);
+    prepare_worklist(project, &mut notes);
     let transitions = transition_csv(project, &mut notes);
     if !project.join("param.txt").exists() {
         write_param(project, transitions.as_deref(), &mut notes);
     }
     notes
+}
+
+fn worklist_name(name: &str) -> bool {
+    let key = normalized_header(name);
+    key.contains("worklist") || key.contains("samplelist")
+}
+
+// don't guess between worklists, or overwrite a list edited in the app
+fn prepare_worklist(project: &Path, notes: &mut Vec<String>) {
+    if find_sample_list(project).is_some() {
+        return;
+    }
+    let lists = root_files(project)
+        .into_iter()
+        .filter(|(_, name)| {
+            !name.starts_with("~$")
+                && worklist_name(name)
+                && [".csv", ".xlsx", ".xlsm", ".xls"]
+                    .iter()
+                    .any(|ext| name.to_ascii_lowercase().ends_with(ext))
+        })
+        .collect::<Vec<_>>();
+    let [(source, name)] = lists.as_slice() else {
+        if !lists.is_empty() {
+            notes.push("Multiple worklists found. Choose one in Edit data → Sample list.".into());
+        }
+        return;
+    };
+    match read_worklist(source).and_then(|(headers, rows)| {
+        write_csv_table(&project.join(DEFAULT_SAMPLE_LIST), &headers, &rows)?;
+        Ok(rows.len())
+    }) {
+        Ok(count) => notes.push(format!(
+            "Imported {count} rows from {name} into {DEFAULT_SAMPLE_LIST}."
+        )),
+        Err(e) => notes.push(format!("{name} could not be imported: {e}.")),
+    }
+}
+
+pub fn read_worklist(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (headers, rows) = match extension.as_str() {
+        "csv" => read_csv_table(path, &[])?,
+        "xlsx" | "xlsm" | "xls" => {
+            let mut book = open_workbook_auto(path).map_err(|e| e.to_string())?;
+            let mut table = None;
+            for name in book.sheet_names() {
+                let sheet = book.worksheet_range(&name).map_err(|e| e.to_string())?;
+                let mut records = filled_rows(&sheet);
+                let Some(header) = records.next() else {
+                    continue;
+                };
+                let headers = header.iter().map(cell_text).collect::<Vec<_>>();
+                if SampleList::from_table(&headers, &[]).is_err() {
+                    continue;
+                }
+                if table.is_some() {
+                    return Err(
+                        "multiple worklist sheets found, export the one to use as CSV".into(),
+                    );
+                }
+                let rows = records.map(|r| r.iter().map(cell_text).collect()).collect();
+                table = Some((headers, rows));
+            }
+            table.ok_or("no sheet contains No. and Sample Name or Index and Sample_ID")?
+        }
+        _ => return Err("choose an Excel or CSV worklist".into()),
+    };
+    let ids = SampleList::from_table(&headers, &rows)?;
+    if ids.is_empty() {
+        return Err("the worklist has no sample names".into());
+    }
+    Ok((headers, rows))
 }
 
 fn root_files(project: &Path) -> Vec<(PathBuf, String)> {
@@ -117,6 +199,7 @@ fn transition_workbook(project: &Path) -> Option<(PathBuf, String)> {
             let lower = name.to_ascii_lowercase();
             // ~$ files are excel's lock files for an open workbook
             !lower.starts_with("~$")
+                && !worklist_name(name)
                 && [".xlsx", ".xlsm", ".xls"]
                     .iter()
                     .any(|extension| lower.ends_with(extension))
@@ -396,6 +479,68 @@ mod tests {
         // a second scan finds nothing left to do
         assert!(prepare(&project).is_empty());
         fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn worklist_is_imported_once_and_never_used_as_a_transition_list() {
+        let project = project("worklist");
+        let path = project.join("Test Worklist.xlsx");
+        write_workbook(
+            &path,
+            &[
+                &[&["notes"]],
+                &[
+                    &["No.", "Sample Name", "Well", "Filename"],
+                    &["1", "A, first", "L4", "test"],
+                    &["2", "A second", "L4", "test"],
+                ],
+            ],
+        );
+        let notes = prepare(&project);
+        assert!(notes.iter().any(|s| s.contains("Imported 2 rows")));
+        assert!(!path.with_extension("csv").exists());
+        let list = SampleList::read(&project).unwrap().unwrap();
+        assert_eq!(list.get("test.wiff", "1 L4").unwrap().name, "A, first");
+        assert_eq!(
+            list.get("test.wiff", "2 L4:Marker").unwrap().name,
+            "A second"
+        );
+        assert!(list.get("test.wiff", "1 L3").is_none());
+        assert!(list.get("other.wiff", "1 L4").is_none());
+        fs::write(
+            project.join(DEFAULT_SAMPLE_LIST),
+            "Index,Sample_ID\n1,edited\n",
+        )
+        .unwrap();
+        assert!(prepare(&project).is_empty());
+        assert_eq!(
+            SampleList::read(&project)
+                .unwrap()
+                .unwrap()
+                .get("test.wiff", "1 L4")
+                .unwrap()
+                .name,
+            "edited"
+        );
+        fs::remove_dir_all(project).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_lists_are_left_for_the_editor() {
+        let project = project("two_worklists");
+        for name in ["run Worklist.xlsx", "other work_list.xlsx"] {
+            write_workbook(
+                &project.join(name),
+                &[&[&["No.", "Sample Name"], &["1", "One"]]],
+            );
+        }
+        assert!(
+            prepare(&project)
+                .iter()
+                .any(|s| s.contains("Multiple worklists"))
+        );
+        assert!(!project.join(DEFAULT_SAMPLE_LIST).exists());
+        fs::remove_dir_all(project).unwrap();
     }
 
     #[test]

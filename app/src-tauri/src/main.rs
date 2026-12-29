@@ -1,6 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod project_setup;
+#[path = "../../../src/samples.rs"]
+mod samples;
+
+use samples::{
+    DEFAULT_SAMPLE_LIST, SampleList, find_sample_list, normalized_header, sample_display_name,
+    window_index,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -36,7 +43,6 @@ const ORIGINAL_BOUNDS_BACKUP: &str = "acq_time_original.csv";
 const ACQ_TIME: &str = "acq_time.csv";
 const RESULTS: &str = "EchoMSkit_results.csv";
 const DATA_DIR: &str = "wiff_dir";
-const DEFAULT_SAMPLE_LIST: &str = "sample_list.csv";
 const DEFAULT_TRANSITIONS: &str = "transitions.csv";
 const DETECT_STEP: (&str, &str) = ("1", "sample window detection");
 const AREA_STEP: (&str, &str) = ("2only", "area calculation and gui plot data");
@@ -116,7 +122,7 @@ struct VisualizerPoint {
 #[serde(rename_all = "camelCase")]
 struct VisualizerWindow {
     label: String,
-    sample_id: Option<String>,
+    sample_name: Option<String>,
     start_index: usize,
     end_index: usize,
     rt_start: f64,
@@ -493,107 +499,6 @@ fn parameter_issues(parameters: &toml::Table) -> Vec<String> {
     issues
 }
 
-// shows acquisitions without the .wiff extension
-fn sample_display_name(file: &str) -> String {
-    let path = Path::new(file);
-    match (path.extension(), path.file_stem()) {
-        (Some(extension), Some(stem)) if extension.eq_ignore_ascii_case("wiff") => {
-            stem.to_string_lossy().into_owned()
-        }
-        _ => file.to_string(),
-    }
-}
-
-// sample list files match with or without the extension
-fn file_key(file: &str) -> String {
-    sample_display_name(file.trim()).to_lowercase()
-}
-
-// the ejection number that starts window labels like "3 B2"
-fn window_index(label: &str) -> Option<u32> {
-    label.split_whitespace().next()?.parse().ok()
-}
-
-// normalizes headers for small csv lookups
-fn normalized_header(value: &str) -> String {
-    value
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
-// finds the sample list in the dataset folder
-fn find_sample_list(project: &Path) -> Option<PathBuf> {
-    let exact = project.join(DEFAULT_SAMPLE_LIST);
-    if exact.is_file() {
-        return Some(exact);
-    }
-    find_named_csv(project, &["sample", "list"])
-}
-
-// sample ids keyed by acquisition and ejection, rows without a file apply to every acquisition
-#[derive(Default)]
-struct SampleIds {
-    by_file: HashMap<(String, u32), String>,
-    any_file: HashMap<u32, String>,
-}
-
-impl SampleIds {
-    fn get(&self, file: &str, label: &str) -> Option<String> {
-        let index = window_index(label)?;
-        self.by_file
-            .get(&(file_key(file), index))
-            .or_else(|| self.any_file.get(&index))
-            .cloned()
-    }
-}
-
-// reads File, Index and Sample_ID columns from the sample list
-fn sample_ids(project: &Path) -> SampleIds {
-    let mut ids = SampleIds::default();
-    let Some(path) = find_sample_list(project) else {
-        return ids;
-    };
-    let Ok((headers, rows)) = read_csv_table(&path, &[]) else {
-        return ids;
-    };
-    let headers = headers
-        .iter()
-        .map(|cell| normalized_header(cell))
-        .collect::<Vec<_>>();
-    let index = |names: &[&str]| {
-        headers
-            .iter()
-            .position(|header| names.contains(&header.as_str()))
-    };
-    let (Some(index_column), Some(sample_column)) = (
-        index(&["index", "ejection", "injection"]),
-        index(&["sampleid"]),
-    ) else {
-        return ids;
-    };
-    let file_column = index(&["file", "datafile", "wiff"]);
-
-    for cells in rows {
-        let cell = |column: usize| cells.get(column).map_or("", |cell| cell.trim());
-        let Ok(number) = cell(index_column).parse::<u32>() else {
-            continue;
-        };
-        let sample_id = cell(sample_column);
-        if sample_id.is_empty() {
-            continue;
-        }
-        match file_column.map(cell).filter(|file| !file.is_empty()) {
-            Some(file) => ids
-                .by_file
-                .insert((file_key(file), number), sample_id.to_string()),
-            None => ids.any_file.insert(number, sample_id.to_string()),
-        };
-    }
-    ids
-}
-
 // writes dragged bounds into acq_time.csv, keeping its sample duration tag
 fn save_bounds_to_acq_time(project: &Path, edits: &[BoundEdit]) -> Result<usize, String> {
     if edits.is_empty() {
@@ -671,42 +576,40 @@ fn write_labeled_results(project: &Path) -> Result<(), String> {
         return Ok(());
     }
     let results = project.join(RESULTS);
-    let (mut header, rows) = read_csv_table(&source, &[])?;
-    if header.is_empty() {
-        fs::write(results, "").map_err(|error| error.to_string())?;
-        return Ok(());
+    let mut reader = csv::Reader::from_path(&source).map_err(|e| e.to_string())?;
+    let headers = reader.headers().map_err(|e| e.to_string())?.clone();
+    if headers.iter().any(|h| h == "File") && headers.iter().any(|h| h == "Sample_ID") {
+        // the worker already resolved the worklist
+        return fs::copy(source, results)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
     }
-
-    let sample_ids = sample_ids(project);
-    let headers = header
-        .iter()
-        .map(|cell| normalized_header(cell))
-        .collect::<Vec<_>>();
-    let sample_index = headers
-        .iter()
-        .position(|header| header == "sample")
-        .unwrap_or(0);
-    let well_index = headers
-        .iter()
-        .position(|header| header == "well")
-        .unwrap_or(2);
-    let insert_index = 3.min(header.len());
-    header.insert(insert_index, "Sample_ID".to_string());
-
-    let mut output_rows = Vec::new();
-    for mut cells in rows {
-        let label = match (cells.get(sample_index), cells.get(well_index)) {
-            (Some(file), Some(well)) => sample_ids.get(file, well).unwrap_or_default(),
-            _ => String::new(),
-        };
-        while cells.len() < insert_index {
-            cells.push(String::new());
-        }
-        cells.insert(insert_index, label);
-        output_rows.push(cells);
+    // older workers and projects without a list put the acquisition in sample
+    let ids = SampleList::read(project)?.unwrap_or_default();
+    let column = |name: &str| {
+        headers
+            .iter()
+            .position(|h| normalized_header(h) == name)
+            .ok_or_else(|| format!("long.csv is missing the {name} column"))
+    };
+    let file = column("sample")?;
+    column("id")?;
+    let well = column("well")?;
+    let mut writer = csv::Writer::from_path(results).map_err(|e| e.to_string())?;
+    let mut header = headers.iter().collect::<Vec<_>>();
+    header.insert(3, "Sample_ID");
+    header.push("File");
+    writer.write_record(header).map_err(|e| e.to_string())?;
+    for record in reader.records() {
+        let record = record.map_err(|e| e.to_string())?;
+        let sample = ids.get(&record[file], &record[well]);
+        let mut cells = record.iter().collect::<Vec<_>>();
+        cells[file] = sample.map_or("", |s| &s.name);
+        cells.insert(3, sample.map_or("", |s| &s.id));
+        cells.push(&record[file]);
+        writer.write_record(cells).map_err(|e| e.to_string())?;
     }
-
-    write_csv_table(&results, &header, &output_rows)
+    writer.flush().map_err(|e| e.to_string())
 }
 
 // removes long.csv when the gui only needed it as a temporary worker output
@@ -969,7 +872,7 @@ fn read_data_editor_content_from_path(
         return Ok(DataEditorContent {
             file,
             text: None,
-            headers: ["File", "Index", "Well", "Sample_ID"]
+            headers: ["File", "Index", "Well", "Sample Name", "Sample_ID"]
                 .map(String::from)
                 .to_vec(),
             rows,
@@ -992,9 +895,7 @@ fn read_data_editor_content_from_path(
     })
 }
 
-/* one row per window in acq_time.csv with the sample id left blank, so a new
-sample list only needs the ids typed in. the well column is just for orientation,
-sample_ids matches columns by header and ignores it */
+// prefill a sample list with the ejection numbers and wells from acq_time.csv
 fn sample_list_template(project: &Path) -> Vec<Vec<String>> {
     let Ok(contents) = fs::read_to_string(project.join(ACQ_TIME)) else {
         return Vec::new();
@@ -1020,6 +921,7 @@ fn sample_list_template(project: &Path) -> Vec<Vec<String>> {
             file.clone(),
             index.to_string(),
             well.to_string(),
+            String::new(),
             String::new(),
         ]);
     }
@@ -1227,7 +1129,7 @@ fn transition_names(path: &Path) -> Result<Vec<String>, String> {
 fn parse_window(
     points: &[VisualizerPoint],
     label: String,
-    sample_id: Option<String>,
+    sample_name: Option<String>,
     raw_start: u32,
     raw_end: u32,
 ) -> VisualizerWindow {
@@ -1249,7 +1151,7 @@ fn parse_window(
     }
     VisualizerWindow {
         label,
-        sample_id,
+        sample_name,
         start_index: start,
         end_index: end,
         rt_start,
@@ -1263,7 +1165,7 @@ fn parse_window(
 fn parse_selected_transition(
     path: &Path,
     transition: &str,
-    sample_ids: &SampleIds,
+    sample_list: &SampleList,
 ) -> Result<Option<VisualizerSample>, String> {
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     let mut reader = BinReader::new(&bytes);
@@ -1296,8 +1198,10 @@ fn parse_selected_transition(
             if start == 0 || end < start || end as usize > points.len() {
                 return Err(format!("{name} has invalid scan bounds for {label}"));
             }
-            let well_sample_id = sample_ids.get(&sample_id, &label);
-            wells.push(parse_window(&points, label, well_sample_id, start, end));
+            let name = sample_list
+                .get(&sample_id, &label)
+                .map(|row| row.name.clone());
+            wells.push(parse_window(&points, label, name, start, end));
         }
         return Ok(Some(VisualizerSample {
             display_name: sample_display_name(&sample_id),
@@ -1444,6 +1348,19 @@ fn visualizer_list_transitions(project_path: String) -> Result<Vec<String>, Stri
 }
 
 #[tauri::command]
+// relabel the open plots without reloading traces or discarding edits
+fn visualizer_sample_names(
+    project_path: String,
+    windows: Vec<(String, String)>,
+) -> Result<Vec<Option<String>>, String> {
+    let samples = SampleList::read(Path::new(&project_path))?.unwrap_or_default();
+    Ok(windows
+        .iter()
+        .map(|(file, label)| samples.get(file, label).map(|s| s.name.clone()))
+        .collect())
+}
+
+#[tauri::command]
 // reads one transition from every plot binary
 fn visualizer_transition(
     project_path: String,
@@ -1459,10 +1376,10 @@ fn visualizer_transition(
     let mut global_rt_max = f64::NEG_INFINITY;
     let mut global_intensity_max = 0.0_f64;
     let mut transition_seen = false;
-    let sample_ids = sample_ids(&project);
+    let sample_list = SampleList::read(&project)?.unwrap_or_default();
 
     for path in plot_files(&project)? {
-        if let Some(sample) = parse_selected_transition(&path, &transition, &sample_ids)? {
+        if let Some(sample) = parse_selected_transition(&path, &transition, &sample_list)? {
             transition_seen = true;
             if !sample.wells.is_empty() {
                 for point in &sample.points {
@@ -1567,6 +1484,47 @@ fn data_editor_read(project_path: String, kind: String) -> Result<DataEditorCont
 }
 
 #[tauri::command]
+// stage the chosen worklist in the editor. save still makes the usual backup
+fn data_editor_import_worklist(
+    project_path: String,
+    path: String,
+) -> Result<DataEditorContent, String> {
+    let project = Path::new(&project_path);
+    let (headers, rows) = project_setup::read_worklist(Path::new(&path))?;
+    let ids = SampleList::from_table(&headers, &rows)?;
+    let windows = sample_list_template(project);
+    let note = if windows.is_empty() {
+        format!("{} worklist rows. Save to apply.", rows.len())
+    } else {
+        let matched = windows
+            .iter()
+            .filter(|row| {
+                ids.get(&row[0], &format!("{} {}", row[1], row[2]))
+                    .is_some()
+            })
+            .count();
+        if matched == 0 {
+            return Err(
+                "No worklist rows match this dataset. Check filenames, ejection numbers and wells."
+                    .into(),
+            );
+        }
+        format!(
+            "{matched} of {} ejections matched. Save to apply.",
+            windows.len()
+        )
+    };
+    Ok(DataEditorContent {
+        file: data_editor_file(project, "sampleList")?,
+        backups: list_data_editor_backups(project, "sampleList")?,
+        headers,
+        rows,
+        text: None,
+        note: Some(note),
+    })
+}
+
+#[tauri::command]
 // previews one editable input backup
 fn data_editor_read_backup(
     project_path: String,
@@ -1590,6 +1548,9 @@ fn data_editor_save(
 ) -> Result<DataEditorContent, String> {
     let project = PathBuf::from(project_path);
     let path = data_editor_path(&project, &input.kind)?;
+    if input.kind == "sampleList" {
+        SampleList::from_table(&input.headers, &input.rows)?;
+    }
     let _ = ensure_data_editor_original_backup(&project, &input.kind)?;
     let _ = backup_data_editor_file(&project, &input.kind, &path)?;
     if let Some(text) = input.text {
@@ -2074,10 +2035,12 @@ fn main() {
             set_theme,
             open_sling,
             visualizer_list_transitions,
+            visualizer_sample_names,
             visualizer_transition,
             visualizer_list_bounds_backups,
             data_editor_files,
             data_editor_read,
+            data_editor_import_worklist,
             data_editor_read_backup,
             data_editor_save,
             data_editor_restore_backup,
@@ -2182,7 +2145,8 @@ mod tests {
                 "window end",
                 "RT at apex",
                 "area",
-                "height"
+                "height",
+                "File"
             ]
         );
         let ids = rows.iter().map(|row| row[3].as_str()).collect::<Vec<_>>();
@@ -2196,6 +2160,9 @@ mod tests {
                 ""
             ]
         );
+        assert_eq!(rows[0][0], "SN0323");
+        assert_eq!(rows[0][9], "run.wiff");
+        assert_eq!(rows[4][0], "");
         assert_eq!(rows[2][1], "Cer\ntransition");
     }
 
@@ -2292,7 +2259,7 @@ mod tests {
         let project = TestProject::new("plot_binary");
         let path = project.0.join("plot_run.wiff.bin");
         let bytes = plot_fixture();
-        let ids = SampleIds::default();
+        let ids = SampleList::default();
         for end in 0..bytes.len() {
             fs::write(&path, &bytes[..end]).unwrap();
             assert!(transition_names(&path).is_err(), "accepted {end} bytes");
@@ -2342,7 +2309,7 @@ mod tests {
         }
         fs::write(&path, &bytes).unwrap();
         assert_eq!(transition_names(&path).unwrap(), ["A", "B"]);
-        let sample = parse_selected_transition(&path, "B", &SampleIds::default())
+        let sample = parse_selected_transition(&path, "B", &SampleList::default())
             .unwrap()
             .unwrap();
         assert_eq!(sample.points[1].rt, 100.000002);
@@ -2405,7 +2372,7 @@ mod tests {
         bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&path, bytes).unwrap();
         assert!(transition_names(&path).is_err());
-        assert!(parse_selected_transition(&path, "Cer", &SampleIds::default()).is_err());
+        assert!(parse_selected_transition(&path, "Cer", &SampleList::default()).is_err());
     }
 
     #[test]
@@ -2500,6 +2467,57 @@ mod tests {
     }
 
     #[test]
+    fn importing_previews_matches_before_replacing_a_sample_list() {
+        let project = TestProject::new("import_samples");
+        let root = project.0.to_string_lossy().into_owned();
+        let live = project.0.join(DEFAULT_SAMPLE_LIST);
+        let source = project.0.join("names.csv");
+        let preview =
+            || data_editor_import_worklist(root.clone(), source.to_string_lossy().into_owned());
+        let original = "File,Index,Sample_ID\ntest,1,old\n";
+        fs::write(&live, original).unwrap();
+        fs::write(
+            project.0.join(ACQ_TIME),
+            "test.wiff,,\n1 L4,1,2\n2 L4:Marker,3,4\n",
+        )
+        .unwrap();
+        fs::write(&source, "Filename,Well,No.,Sample Name\nwrong,L4,1,A\n").unwrap();
+        assert!(preview().err().unwrap().contains("No worklist rows match"));
+        fs::write(
+            &source,
+            "Filename,Well,No.,Sample Name\ntest,L4,1,A\ntest,L4,2,B\n",
+        )
+        .unwrap();
+        let staged = preview().unwrap();
+        assert!(staged.note.unwrap().contains("2 of 2"));
+        assert_eq!(fs::read_to_string(&live).unwrap(), original);
+        data_editor_save(
+            root.clone(),
+            DataEditorSaveInput {
+                kind: "sampleList".into(),
+                headers: staged.headers,
+                rows: staged.rows,
+                text: None,
+            },
+        )
+        .unwrap();
+        let names = visualizer_sample_names(
+            root,
+            vec![
+                ("test.wiff".into(), "1 L4".into()),
+                ("test.wiff".into(), "2 L4:Marker".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(names, [Some("A".into()), Some("B".into())]);
+        assert_eq!(
+            fs::read_to_string(project.0.join("data_file_backups/sampleList/original.csv"))
+                .unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn missing_sample_list_opens_with_the_detected_windows() {
         let project = TestProject::new("sample_list_template");
         let read = || {
@@ -2519,13 +2537,16 @@ mod tests {
         )
         .unwrap();
         let template = read();
-        assert_eq!(template.headers, ["File", "Index", "Well", "Sample_ID"]);
+        assert_eq!(
+            template.headers,
+            ["File", "Index", "Well", "Sample Name", "Sample_ID"]
+        );
         assert_eq!(
             template.rows,
             [
-                ["run.wiff", "1", "B2:Marker", ""],
-                ["run.wiff", "2", "B3", ""],
-                ["other.wiff", "1", "", ""],
+                ["run.wiff", "1", "B2:Marker", "", ""],
+                ["run.wiff", "2", "B3", "", ""],
+                ["other.wiff", "1", "", "", ""],
             ]
         );
 
@@ -2539,7 +2560,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            sample_ids(&project.0).get("run.wiff", "2 B3").as_deref(),
+            SampleList::read(&project.0)
+                .unwrap()
+                .unwrap()
+                .get("run.wiff", "2 B3")
+                .map(|row| row.name.as_str()),
             Some("SN0323")
         );
         assert!(read().note.is_none());
