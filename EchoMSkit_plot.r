@@ -12,17 +12,16 @@ plot_colors_alpha50 <- paste0(plot_colors, "80")
 
 # use the same names the worker matched by acquisition and ejection
 .PlotSampleNames <- function() {
-  for (path in c("long.csv", "EchoMSkit_results.csv")) {
-    if (!file.exists(path) || file.size(path) == 0) next
-    header <- names(read.csv(path, nrows = 0, check.names = FALSE))
-    fields <- c("File", "well", "sample")
-    if (!all(fields %in% header)) next
-    rows <- read.csv(path, colClasses = ifelse(header %in% fields, "character", "NULL"),
-                     na.strings = NULL, check.names = FALSE)
-    rows <- unique(rows[nzchar(rows$sample), ])
-    return(setNames(rows$sample, paste(rows$File, rows$well, sep = "\r")))
-  }
-  character()
+  # a fresh unnamed cli run must never inherit names from an older gui export
+  path <- if (file.exists("long.csv")) "long.csv" else "EchoMSkit_results.csv"
+  if (!file.exists(path) || file.size(path) == 0) return(character())
+  header <- names(read.csv(path, nrows = 0, check.names = FALSE))
+  fields <- c("File", "well", "sample")
+  if (!all(fields %in% header)) return(character())
+  rows <- read.csv(path, colClasses = ifelse(header %in% fields, "character", "NULL"),
+                   na.strings = NULL, check.names = FALSE)
+  rows <- unique(rows[nzchar(rows$sample), ])
+  setNames(rows$sample, paste(rows$File, rows$well, sep = "\r"))
 }
 
 sample_names <- .PlotSampleNames()

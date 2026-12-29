@@ -123,6 +123,8 @@ sidecar (prepared by the platform build script in `app/`). The worker tests buil
 small synthetic `.wiff` and `.wiff.scan` files and invoke the real CLI; they do
 not modify existing datasets.
 
+With R installed, `Rscript tests/plot.r` checks PDF sample names in a temporary folder.
+
 ## Data format notes
 
 SCIEX OS writes `.wiff2` as an encrypted database, so EchoMSkit reads the `.wiff`
