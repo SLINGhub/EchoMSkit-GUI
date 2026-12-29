@@ -1369,9 +1369,40 @@ async fn visualizer_transition(
     project_path: String,
     transition: String,
     cache: State<'_, PlotCache>,
-) -> Result<VisualizerTransitionData, String> {
+) -> Result<tauri::ipc::Response, String> {
     let cache = cache.inner().clone();
-    background(move || load_transition(project_path, transition, &cache)).await
+    background(move || {
+        let data = load_transition(project_path, transition, &cache)?;
+        encode_transition(data).map(tauri::ipc::Response::new)
+    })
+    .await
+}
+
+// a length-prefixed json header followed by a u32 count and f64 pairs per sample
+fn encode_transition(mut data: VisualizerTransitionData) -> Result<Vec<u8>, String> {
+    let traces: Vec<_> = data
+        .samples
+        .iter_mut()
+        .map(|sample| std::mem::take(&mut sample.points))
+        .collect();
+    let mut bytes = vec![0; 4];
+    serde_json::to_writer(&mut bytes, &data).map_err(|e| e.to_string())?;
+    let length = u32::try_from(bytes.len() - 4).map_err(|e| e.to_string())?;
+    bytes[..4].copy_from_slice(&length.to_le_bytes());
+    bytes
+        .try_reserve_exact(traces.iter().map(|trace| 4 + trace.len() * 16).sum())
+        .map_err(|e| e.to_string())?;
+    for trace in traces {
+        let count = u32::try_from(trace.len()).map_err(|e| e.to_string())?;
+        bytes.extend_from_slice(&count.to_le_bytes());
+        let start = bytes.len();
+        bytes.resize(start + trace.len() * 16, 0);
+        for (pair, point) in bytes[start..].chunks_exact_mut(16).zip(trace) {
+            pair[..8].copy_from_slice(&point.rt.to_le_bytes());
+            pair[8..].copy_from_slice(&point.intensity.to_le_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 fn load_transition(
@@ -2366,6 +2397,49 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn packed_transitions_keep_metadata_and_every_point_in_sample_order() {
+        let project = TestProject::new("packed");
+        let misc = project.0.join("misc");
+        fs::create_dir(&misc).unwrap();
+        for name in ["α", "β"] {
+            fs::write(misc.join(format!("plot_{name}.wiff.bin")), plot_fixture()).unwrap();
+        }
+        let mut view = load_transition(
+            project.0.display().to_string(),
+            "Cer".into(),
+            &PlotCache::default(),
+        )
+        .unwrap();
+        view.samples[1].points[1].rt = 101.123456789;
+        view.samples[1].points[2].intensity = f64::from_bits(1);
+        let bytes = encode_transition(view.clone()).unwrap();
+        let mut reader = BinReader {
+            data: &bytes,
+            pos: 0,
+            value_bytes: 8,
+        };
+        let length = reader.u32().unwrap() as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(reader.take(length).unwrap()).unwrap();
+        assert_eq!(header["wellCount"], 2);
+        assert_eq!(header["transition"], "Cer");
+        for (i, sample) in view.samples.iter().enumerate() {
+            assert_eq!(header["samples"][i]["displayName"], sample.display_name);
+            assert_eq!(header["samples"][i]["wells"][0]["area"], 1200.);
+            assert_eq!(header["samples"][i]["points"], serde_json::json!([]));
+            assert_eq!(reader.u32().unwrap() as usize, sample.points.len());
+            for point in &sample.points {
+                assert_eq!(reader.number().unwrap().to_bits(), point.rt.to_bits());
+                assert_eq!(
+                    reader.number().unwrap().to_bits(),
+                    point.intensity.to_bits()
+                );
+            }
+        }
+        assert_eq!(reader.pos, bytes.len());
     }
 
     #[test]

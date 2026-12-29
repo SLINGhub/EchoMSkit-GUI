@@ -2921,6 +2921,30 @@ function renderVisualizerCharts(data, options = {}) {
   requestAnimationFrame(drawBatch);
 }
 
+// tauri uses an ArrayBuffer for binary responses and a byte array on its fallback transport
+function decodeTransition(payload) {
+  if (typeof payload?.transition === "string") return payload;
+  const bytes = new Uint8Array(payload);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerEnd = 4 + view.getUint32(0, true);
+  const header = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(4, headerEnd));
+  const data = JSON.parse(header);
+  let offset = headerEnd;
+  for (const sample of data.samples) {
+    const count = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + 16 * count > bytes.length) throw new Error("Incomplete plot data");
+    const points = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      points[i] = { rt: view.getFloat64(offset, true), intensity: view.getFloat64(offset + 8, true) };
+      offset += 16;
+    }
+    sample.points = points;
+  }
+  if (offset !== bytes.length) throw new Error("Unexpected plot data");
+  return data;
+}
+
 // loads and renders the selected transition
 async function renderSelectedTransition(options = {}) {
   const transition = elements.visualizerTransition.value;
@@ -2944,7 +2968,7 @@ async function renderSelectedTransition(options = {}) {
         })
       : { ...mockVisualizerData, transition };
     if (token !== visualizer.loadToken || project?.path !== projectPath) return;
-    renderVisualizerCharts(data, {
+    renderVisualizerCharts(decodeTransition(data), {
       scrollY,
       keepUniformView: options.keepUniformView === true,
     });

@@ -32,6 +32,7 @@ function element() {
 function loadApp(invoke = async () => {}) {
   const nodes = new Map();
   const context = vm.createContext({
+    TextDecoder,
     window: {
       __TAURI__: { core: { invoke } },
       requestAnimationFrame() {}, clearTimeout() {}, setTimeout() {},
@@ -480,4 +481,39 @@ test("late project setup and refresh cannot replace a newer folder", async () =>
   refreshed.resolve({ path: "/initial", setup: [] });
   await Promise.all([old, pending]);
   assert.equal(app.get("project.path"), "/second");
+});
+
+test("binary and fallback transports preserve f64 points across multiple samples", () => {
+  const decode = loadApp().get("decodeTransition");
+  const data = {
+    transition: "α + β",
+    samples: [
+      { sampleId: "é.wiff", points: [{ rt: 100.123456789, intensity: 0.000017654321 }] },
+      { sampleId: "b.wiff", points: [{ rt: 0, intensity: 0 }, { rt: 2, intensity: Number.MIN_VALUE }] },
+    ],
+  };
+  const header = new TextEncoder().encode(JSON.stringify({
+    ...data, samples: data.samples.map((s) => ({ ...s, points: [] })),
+  }));
+  const bytes = new Uint8Array(4 + header.length + 8 + 3 * 16);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, header.length, true);
+  bytes.set(header, 4);
+  let offset = 4 + header.length;
+  for (const sample of data.samples) {
+    view.setUint32(offset, sample.points.length, true);
+    offset += 4;
+    for (const point of sample.points) {
+      view.setFloat64(offset, point.rt, true);
+      view.setFloat64(offset + 8, point.intensity, true);
+      offset += 16;
+    }
+  }
+  for (const payload of [bytes.buffer, Array.from(bytes), data]) {
+    assert.deepEqual(JSON.parse(JSON.stringify(decode(payload))), data);
+  }
+  assert.throws(() => decode([...bytes, 0]), /Unexpected plot data/);
+  for (let i = 0; i < bytes.length; i++) assert.throws(() => decode(bytes.slice(0, i)));
+  view.setUint32(4 + header.length, 0xffffffff, true);
+  assert.throws(() => decode(bytes.buffer), /Incomplete plot data/);
 });
