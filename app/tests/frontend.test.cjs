@@ -255,3 +255,27 @@ test("a project reset invalidates in-flight backup lists and their errors", asyn
     assert.equal(app.get("visualizer.backupLabels.old"), undefined);
   }
 });
+
+test("rendering preserves blank wells, repeated wells and zero-area scans", () => {
+  const app = loadApp();
+  app.evaluate(`
+    performance = { now: () => 0 };
+    requestAnimationFrame = (callback) => callback();
+    createChart = (sample, well) => ({ sample, well });
+    const zeros = { height: 0, area: 0, startIndex: 0, endIndex: 1, rtStart: 0, rtEnd: 1 };
+    const blank = { ...zeros, label: "1 L1" };
+    const single = { ...zeros, label: "2 L1", height: 42, endIndex: 0, rtEnd: 0 };
+    const peak = { ...zeros, label: "3 L2", height: 5, area: 150 };
+    renderVisualizerCharts({ transition: "A", samples: [
+      { wells: [blank, single, peak] }, { wells: [blank] }
+    ] });
+  `);
+  assert.equal(app.get("visualizer.charts.map(c => c.well.label).join()"), "1 L1,2 L1,3 L2,1 L1");
+  assert.equal(app.get("elements.visualizerStatus.textContent"), "4 well plots rendered");
+  app.evaluate(`
+    renderVisualizerCharts({ transition: "B", samples: [{ wells: [blank] }] });
+    visualizer.charts[0].sample.points = [{ rt: 0, intensity: 0 }, { rt: 1, intensity: 0 }];
+  `);
+  assert.equal(app.get("visualizer.charts.length"), 1);
+  assert.ok(app.get("initialChartView(visualizer.charts[0].sample, blank).yMax") > 0);
+});

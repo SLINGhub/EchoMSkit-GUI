@@ -1214,27 +1214,10 @@ fn parse_window(
     raw_start: u32,
     raw_end: u32,
 ) -> VisualizerWindow {
-    if points.is_empty() {
-        return VisualizerWindow {
-            label,
-            sample_id,
-            start_index: 0,
-            end_index: 0,
-            rt_start: 0.0,
-            rt_end: 0.0,
-            apex_rt: 0.0,
-            height: 0.0,
-            area: 0.0,
-        };
-    }
-    let last = points.len().saturating_sub(1);
-    let mut start = (raw_start.saturating_sub(1) as usize).min(last);
-    let mut end = (raw_end.saturating_sub(1) as usize).min(last);
-    if end < start {
-        std::mem::swap(&mut start, &mut end);
-    }
-    let rt_start = points.get(start).map_or(0.0, |point| point.rt);
-    let rt_end = points.get(end).map_or(rt_start, |point| point.rt);
+    let start = raw_start as usize - 1;
+    let end = raw_end as usize - 1;
+    let rt_start = points[start].rt;
+    let rt_end = points[end].rt;
     let mut apex_rt = rt_start;
     let mut height = 0.0_f32;
     let mut area = 0.0_f32;
@@ -1278,10 +1261,12 @@ fn parse_selected_transition(
         let point_count = reader.u32()? as usize;
         let mut points = Vec::with_capacity(point_count.min(bytes.len() / 8));
         for _ in 0..point_count {
-            points.push(VisualizerPoint {
-                rt: reader.f32()?,
-                intensity: reader.f32()?,
-            });
+            let rt = reader.f32()?;
+            let intensity = reader.f32()?;
+            if !rt.is_finite() || !intensity.is_finite() {
+                return Err(format!("{name} has a non-finite scan value"));
+            }
+            points.push(VisualizerPoint { rt, intensity });
         }
         let sample_id = sample_id_from_plot(path);
         let window_count = reader.u16()?;
@@ -1290,17 +1275,11 @@ fn parse_selected_transition(
             let label = reader.string()?;
             let start = reader.u32()?;
             let end = reader.u32()?;
-            let well_sample_id = sample_ids.get(&sample_id, &label);
-            let well = parse_window(&points, label, well_sample_id, start, end);
-            if well.end_index > well.start_index
-                && well.rt_end > well.rt_start
-                && well.height.is_finite()
-                && well.height > 0.0
-                && well.area.is_finite()
-                && well.area > 0.0
-            {
-                wells.push(well);
+            if start == 0 || end < start || end as usize > points.len() {
+                return Err(format!("{name} has invalid scan bounds for {label}"));
             }
+            let well_sample_id = sample_ids.get(&sample_id, &label);
+            wells.push(parse_window(&points, label, well_sample_id, start, end));
         }
         return Ok(Some(VisualizerSample {
             display_name: sample_display_name(&sample_id),
@@ -1481,7 +1460,7 @@ fn visualizer_transition(
 
     if samples.is_empty() {
         let message = if transition_seen {
-            format!("transition {transition} has no nonblank sample plots")
+            format!("transition {transition} has no sample windows")
         } else {
             format!("transition {transition} was not found in EchoMSkit plot data")
         };
@@ -2323,6 +2302,50 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn visualizer_keeps_blank_and_single_scan_windows_in_acquisition_order() {
+        let project = TestProject::new("zero_windows");
+        let misc = project.0.join("misc");
+        fs::create_dir(&misc).unwrap();
+        let mut bytes = 1_u16.to_le_bytes().to_vec();
+        bytes.extend_from_slice(b"Cer\0");
+        bytes.extend_from_slice(&5_u32.to_le_bytes());
+        for (rt, y) in [0.0_f32, 0.0, 10.0, 0.0, 0.0].into_iter().enumerate() {
+            bytes.extend_from_slice(&(rt as f32).to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+        }
+        bytes.extend_from_slice(&3_u16.to_le_bytes());
+        for (name, start, end) in [("1 L1", 1_u32, 2_u32), ("2 L1", 3, 3), ("3 L2", 4, 5)] {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&start.to_le_bytes());
+            bytes.extend_from_slice(&end.to_le_bytes());
+        }
+        let path = misc.join("plot_run.wiff.bin");
+        fs::write(&path, &bytes).unwrap();
+        let load = || visualizer_transition(project.0.display().to_string(), "Cer".into());
+        let data = load().unwrap();
+        assert_eq!(data.well_count, 3);
+        let wells = &data.samples[0].wells;
+        assert_eq!(
+            wells.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["1 L1", "2 L1", "3 L2"]
+        );
+        assert_eq!((wells[1].height, wells[1].area), (10.0, 0.0));
+        assert_eq!(wells[2].height, 0.0);
+
+        // a completely flat transition still has a plot for every well
+        let middle_intensity = 2 + 4 + 4 + 2 * 8 + 4;
+        bytes[middle_intensity..middle_intensity + 4].fill(0);
+        fs::write(&path, &bytes).unwrap();
+        let flat = load().unwrap();
+        assert_eq!(flat.global_intensity_max, 0.0);
+        assert_eq!(flat.well_count, 3);
+        *bytes.last_mut().unwrap() = 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(load().err().unwrap().contains("invalid scan bounds"));
     }
 
     #[test]

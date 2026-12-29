@@ -1852,7 +1852,8 @@ function medianPointSpacing(points) {
 // compares a nearby candidate window to the reference shape
 function bestAutoShift(chart, referenceProfile) {
   const points = chart.sample.points;
-  if (points.length < 3 || !referenceProfile?.values?.length) return null;
+  // a blank must not pick up a peak from the next ejection
+  if (chart.integration.area === 0 || points.length < 3 || !referenceProfile?.values?.length) return null;
   const width = referenceProfile.width;
   const apexOffset = width * (referenceProfile.apexFraction ?? 0.5);
   const baseStart = chart.integration.rtStart;
@@ -1948,6 +1949,7 @@ function uniqueSortedNumbers(values, precision = 5) {
 // sets chart bounds from two point indices
 function setChartIntegration(chart, firstIndex, secondIndex) {
   const points = chart.sample.points;
+  if (points.length < 2) return;
   const startIndex = Math.max(0, Math.min(points.length - 2, Math.min(firstIndex, secondIndex)));
   const endIndex = Math.max(startIndex + 1, Math.min(points.length - 1, Math.max(firstIndex, secondIndex)));
   chart.integration = {
@@ -2747,16 +2749,7 @@ function renderVisualizerCharts(data, options = {}) {
   const jobs = [];
   for (const sample of data.samples) {
     for (const well of sample.wells) {
-      if (
-        Number.isFinite(well.height) &&
-        Number.isFinite(well.area) &&
-        well.height > 0 &&
-        well.area > 0 &&
-        well.rtEnd > well.rtStart &&
-        well.endIndex > well.startIndex
-      ) {
-        jobs.push({ sample, well });
-      }
+      jobs.push({ sample, well });
     }
   }
   let cursor = 0;
@@ -2767,7 +2760,7 @@ function renderVisualizerCharts(data, options = {}) {
     elements.visualizerRefresh.disabled = false;
     updateSaveButton();
     updateBackupButtons();
-    visualizerMessage("No nonblank well plots were found for this transition.");
+    visualizerMessage("No sample windows were found for this transition.");
     restoreVisualizerScroll(scrollY);
     return;
   }
