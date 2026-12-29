@@ -55,6 +55,16 @@ impl TraceCache {
         }
     }
 
+    // tracking restarts at each ejection, so edits can change the trace itself
+    pub fn set_drift_windows(&mut self, windows: &[(String, f32, f32)]) {
+        self.inputs.update(b"track_mz_drift_v1");
+        self.inputs.update(windows.len().to_le_bytes());
+        for (_, start, end) in windows {
+            self.inputs.update(start.to_le_bytes());
+            self.inputs.update(end.to_le_bytes());
+        }
+    }
+
     fn fingerprint(&self, bytes: &[u8]) -> [u8; 32] {
         self.inputs.clone().chain_update(bytes).finalize().into()
     }

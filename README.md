@@ -23,6 +23,7 @@ The GUI sets up a raw SCIEX export when the folder is selected or refreshed: `.w
 transition_list = "transitions.csv"
 sample_duration = 30   # seconds of signal per ejection, the window width
 mass_tolerance = 0.03  # optional, ± Da, applied to every transition
+track_mz_drift = false  # optional, keep the target m/z fixed by default
 ```
 
 The transition list needs a name, Q1 and Q3 column. Columns are matched by header, so SCIEX style sheets (`Name`, `Precursor (Q1) Mass (Da)`, `Fragment (Q3) Mass (Da)`, `XIC Width (Da)`) and plain `Name,Q1,Q3` lists both work. A blank Q3 traces the precursor in the TOF MS scan; otherwise the Q3 mass is extracted from the TOF MS/MS experiment whose precursor is within 0.5 Da of Q1.
@@ -31,9 +32,13 @@ The transition list needs a name, Q1 and Q3 column. Columns are matched by heade
 
 ### m/z drift within a peak
 
-EchoMSkit keeps the extraction window centered on the requested m/z and uses each scan’s calibration to locate it. As the measured peak moves over retention time, the full signal counts while the profile stays inside the window. If it drifts across an edge, only the overlapping portion contributes and the reported area can drop. EchoMSkit does not automatically recenter the window on a moving peak.
+By default, EchoMSkit uses each scan’s calibration to locate a fixed m/z window. It sums the measured profile inside that window, including fractional contributions at the edges. If a peak drifts across an edge during an ejection, the extracted area can drop.
 
-To check how sensitive an area is to the window width, compare the same transition at two widths with `mass_tolerance` unset. A wider window can also include nearby ions, so an increase in area alone does not establish drift.
+Set `track_mz_drift = true` in `param.txt` and rerun the project to follow small shifts in MS1 and MS2. The XIC width stays the same. Its center can move by up to half the width in either direction. For a width of 0.02 Da, the center can move by ±0.01 Da, so the window can reach 0.02 Da from the original target. A `mass_tolerance` override sets the half-width for both extraction and tracking.
+
+Tracking evaluates each transition and ejection separately. It estimates the peak position from the apex and its two neighbors in the calibrated scan. It requires a single peak with contiguous bins, at least three consecutive qualifying scans and a position within half the allowed shift of the target at least once. A step exceeding half the allowed shift breaks the sequence. The measured positions must span at least 10% of the allowed shift. Missing signal, multiple resolved peaks, overlapping ejections and unsupported scans retain the fixed window.
+
+**Check the result against a fixed-window run before adopting tracking for a method.** Nearby unresolved ions can influence the estimated position. A larger area alone does not establish drift. With tracking on, editing ejection times triggers fresh extraction for that acquisition. To reproduce the original behavior, set `track_mz_drift = false` or omit the key and rerun.
 
 ### Sample names
 

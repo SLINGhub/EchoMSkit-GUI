@@ -486,6 +486,7 @@ fn malformed_param_returns_error_without_panic() {
         "transition_list = 'transitions.csv'\n",
         "transition_list = 'transitions.csv'\nsample_duration = 0\n",
         "transition_list = 'transitions.csv'\nsample_duration = 6\nmass_tolerance = -1\n",
+        "transition_list = 'transitions.csv'\nsample_duration = 6\ntrack_mz_drift = 1\n",
         "sample_duration = 6\n",
     ] {
         let project = Project::with_run();
@@ -854,6 +855,91 @@ fn cached_areas(project: &Project, reuse: bool) -> Output {
         .arg("2only")
         .output()
         .unwrap()
+}
+
+#[test]
+fn optional_drift_tracking_follows_the_peak_and_invalidates_cached_traces() {
+    let project = Project::new();
+    project.write_wiff(&Fixture {
+        // the last scan of each ejection clips a different edge of the window
+        fragment: |cycle| {
+            let shift = if cycle % 2 == 0 { -10 } else { 10 };
+            let drift = match cycle {
+                4..=9 => [0, 0, 0, 1, 2, 3][cycle as usize - 4],
+                16..=21 => [0, 0, 0, -1, -2, -3][cycle as usize - 16],
+                _ => 0,
+            };
+            (f64::from(shift) / 10.0, (100_000 + shift + drift) as u32)
+        },
+        ..Fixture::default()
+    });
+    project.write(
+        "transitions.csv",
+        "Name,Q1,Q3,XIC Width (Da)\nFrag,500,100,0.014\nPrecursor,500,,0.02\n",
+    );
+    project.succeed("1");
+    let windows = project.read("acq_time.csv");
+    let param = project.read("param.txt");
+    let mode =
+        |enabled| project.write("param.txt", &format!("{param}track_mz_drift = {enabled}\n"));
+    let check = |reuse| {
+        let result = cached_areas(&project, reuse);
+        assert!(result.status.success(), "{:?}", result.stderr);
+        (
+            project.read("long.csv"),
+            fs::read(project.0.join("misc/plot_run.wiff.bin")).unwrap(),
+            result.stdout,
+        )
+    };
+    let fixed = check(false);
+    mode(false);
+    assert_eq!(check(true), fixed);
+    mode(true);
+    let tracked = check(true);
+    assert_eq!(tracked, check(false));
+    assert_eq!(tracked, check(true));
+    assert!(String::from_utf8_lossy(&tracked.2).contains("m/z drift tracking on"));
+    assert_ne!(fixed.1, tracked.1);
+    let areas = |text: &str| {
+        text.lines()
+            .skip(1)
+            .map(|line| line.split(',').nth(6).unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(areas(&tracked.0), [120.0, 120.0, 24.0, 24.0]);
+    let before = areas(&fixed.0);
+    assert!((before[0] - 117.5).abs() < 0.001);
+    assert!((before[1] - 117.5).abs() < 0.001);
+    assert_eq!(&before[2..], &[24.0, 24.0]);
+    assert_eq!(project.read("acq_time.csv"), windows);
+
+    // cut the first run down to two observations. the earlier window must
+    // not lend its tracking decision to the edited trace
+    project.write(
+        "acq_time.csv",
+        &windows.replace("0.043,0.176", "0.134,0.176"),
+    );
+    let edited = check(true);
+    assert_ne!(edited.1, tracked.1);
+    // compare scan intensities independently of the changed plot boundaries
+    let last = 15 + 9 * 16 + 8;
+    assert_eq!(edited.1[last..last + 8], fixed.1[last..last + 8]);
+    assert_ne!(edited.1[last..last + 8], tracked.1[last..last + 8]);
+    assert_eq!(edited, check(false));
+    project.write("acq_time.csv", &windows);
+    assert_eq!(check(true), tracked);
+    mode(false);
+    assert_eq!(check(true), fixed);
+
+    // with three workers the second peak crosses a chunk boundary
+    fs::OpenOptions::new()
+        .write(true)
+        .open(project.0.join(format!("{WIFF}.scan")))
+        .unwrap()
+        .set_len(48 << 20)
+        .unwrap();
+    mode(true);
+    assert_eq!(check(false), tracked);
 }
 
 #[test]

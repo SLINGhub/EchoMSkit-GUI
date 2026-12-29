@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+mod drift;
+
 const METHOD: &str = "/MethodSubtree/Method1/DeviceMethod0";
 const SAMPLE: &str = "/SampleSubtree/Sample1";
 // every stream in the .wiff starts with the same 32 byte record header
@@ -43,6 +45,13 @@ pub struct Target {
     pub experiment: usize,
     pub mz: f64,
     pub half_width: f64,
+}
+
+impl Target {
+    // sciex extraction uses the target mass to five decimal places
+    fn center(&self) -> f64 {
+        (self.mz * 100_000.0).round() / 100_000.0
+    }
 }
 
 pub fn scan_path(wiff: &Path) -> PathBuf {
@@ -186,6 +195,18 @@ struct Calibration {
     t0: f64,
 }
 
+impl Calibration {
+    // sqrt(mz) = a * ((bin - 0.75 * start) / 10 - t0)
+    fn bin(&self, start: u32, sqrt_mz: f64) -> f64 {
+        0.75 * f64::from(start) + 10.0 * (sqrt_mz / self.a + self.t0)
+    }
+
+    fn mass(&self, start: u32, bin: f64) -> Option<f64> {
+        let root = self.a * ((bin - 0.75 * f64::from(start)) / 10.0 - self.t0);
+        (root > 0.0).then_some(root * root)
+    }
+}
+
 fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let mut value = 0_u64;
     for shift in (0..64).step_by(7) {
@@ -293,6 +314,15 @@ struct Window {
     sum: f64,
 }
 
+impl Window {
+    fn add(&mut self, bin: f64, value: u32) {
+        let distance = (self.lo - bin).max(bin - self.hi);
+        if distance < 1.0 {
+            self.sum += f64::from(value) * (1.0 - distance.max(0.0));
+        }
+    }
+}
+
 /* the xic is a sum of the measured profile. a bin inside the mass window
 counts in full, the bin just outside either edge contributes in proportion
 to the fraction covered. a single ion still counts */
@@ -309,10 +339,7 @@ fn sum_profile(stream: &[u8], start: u32, windows: &mut [Window]) -> Result<(), 
             if window.lo >= bin + 1.0 {
                 break;
             }
-            let distance = (window.lo - bin).max(bin - window.hi);
-            if distance < 1.0 {
-                window.sum += f64::from(value) * (1.0 - distance.max(0.0));
-            }
+            window.add(bin, value);
         }
     }
 
@@ -333,18 +360,43 @@ fn sum_profile(stream: &[u8], start: u32, windows: &mut [Window]) -> Result<(), 
     })
 }
 
+struct Chunk {
+    xics: Vec<Xic>,
+    candidates: Vec<Vec<Option<drift::Candidate>>>,
+}
+
+impl Chunk {
+    fn new(targets: usize, cycles: usize, tracking: bool) -> Self {
+        let tracked = if tracking { targets } else { 0 };
+        Self {
+            xics: (0..targets).map(|_| Vec::with_capacity(cycles)).collect(),
+            candidates: (0..tracked).map(|_| Vec::with_capacity(cycles)).collect(),
+        }
+    }
+
+    // merge before tracking so a run of matching scans can cross a chunk boundary
+    fn finish(mut self, tracking: Option<&[(String, f32, f32)]>) -> Vec<Xic> {
+        if let Some(bounds) = tracking {
+            for (xic, candidates) in self.xics.iter_mut().zip(self.candidates) {
+                drift::apply(xic, &candidates, bounds);
+            }
+        }
+        self.xics
+    }
+}
+
 // calibrate each scan separately and skip experiments without targets
 pub fn extract_xics(
     wiff: &Path,
     acquisition: &Acquisition,
     targets: &[Target],
     workers: usize,
+    tracking: Option<&[(String, f32, f32)]>,
 ) -> Result<Vec<Xic>, Box<dyn Error>> {
     let experiments = acquisition.experiments.len();
     let mut by_experiment = vec![Vec::new(); experiments];
     for (index, target) in targets.iter().enumerate() {
-        // sciex extraction uses the target mass to five decimal places
-        let mz = (target.mz * 100_000.0).round() / 100_000.0;
+        let mz = target.center();
         let lo = (mz - target.half_width).max(0.0).sqrt();
         let hi = (mz + target.half_width).sqrt();
         if !hi.is_finite() || mz <= 0.0 {
@@ -377,7 +429,10 @@ pub fn extract_xics(
         .max(1);
     let scans = &acquisition.scans;
     if chunks == 1 {
-        return extract_chunk(scan, scans, 0, &by_experiment, targets.len());
+        return Ok(
+            extract_chunk(scan, scans, 0, &by_experiment, targets, tracking.is_some())?
+                .finish(tracking),
+        );
     }
     let cycles = scans.len().div_ceil(experiments);
     let chunk_size = cycles.div_ceil(chunks) * experiments;
@@ -394,19 +449,28 @@ pub fn extract_xics(
         File::open(&path)
             .map_err(|e| e.to_string())
             .and_then(|file| {
-                extract_chunk(file, chunk, offset, &by_experiment, targets.len())
-                    .map_err(|e| e.to_string())
+                extract_chunk(
+                    file,
+                    chunk,
+                    offset,
+                    &by_experiment,
+                    targets,
+                    tracking.is_some(),
+                )
+                .map_err(|e| e.to_string())
             })
     });
-    let mut xics = (0..targets.len())
-        .map(|_| Vec::with_capacity(cycles))
-        .collect::<Vec<_>>();
+    let mut merged = Chunk::new(targets.len(), cycles, tracking.is_some());
     for part in parts {
-        for (trace, points) in xics.iter_mut().zip(part?) {
+        let part = part?;
+        for (trace, points) in merged.xics.iter_mut().zip(part.xics) {
+            trace.extend(points);
+        }
+        for (trace, points) in merged.candidates.iter_mut().zip(part.candidates) {
             trace.extend(points);
         }
     }
-    Ok(xics)
+    Ok(merged.finish(tracking))
 }
 
 fn extract_chunk(
@@ -414,13 +478,13 @@ fn extract_chunk(
     scans: &[ScanEntry],
     mut cursor: u64,
     by_experiment: &[Vec<(usize, f64, f64)>],
-    targets: usize,
-) -> Result<Vec<Xic>, Box<dyn Error>> {
+    targets: &[Target],
+    tracking: bool,
+) -> Result<Chunk, Box<dyn Error>> {
     let experiments = by_experiment.len();
     let cycles = scans.len().div_ceil(experiments);
-    let mut xics = (0..targets)
-        .map(|_| Vec::with_capacity(cycles))
-        .collect::<Vec<_>>();
+    let mut chunk = Chunk::new(targets.len(), cycles, tracking);
+    let mut bins = Vec::new();
     file.seek(SeekFrom::Start(SCAN_FILE_HEADER + 24 + cursor))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut record = Vec::new();
@@ -451,23 +515,29 @@ fn extract_chunk(
         }
         let start = u32::from_le_bytes(le(data, 4).ok_or("scan record is truncated")?);
 
-        // sqrt(mz) = a * ((bin - 0.75 * start) / 10 - t0)
-        let bin_of = |sqrt_mz: f64| {
-            0.75 * f64::from(start) + 10.0 * (sqrt_mz / calibration.a + calibration.t0)
-        };
         windows.clear();
         windows.extend(wanted.iter().map(|&(target, lo, hi)| Window {
-            lo: bin_of(lo),
-            hi: bin_of(hi),
+            lo: calibration.bin(start, lo),
+            hi: calibration.bin(start, hi),
             target,
             sum: 0.0,
         }));
-        sum_profile(&data[8..], start, &mut windows)?;
+        if tracking {
+            bins.clear();
+            decode_bins(&data[8..], start, |bin, value| bins.push((bin, value)))?;
+            for window in &mut windows {
+                let index = window.target;
+                let candidate = drift::measure(&bins, window, &targets[index], &calibration, start);
+                chunk.candidates[index].push(candidate);
+            }
+        } else {
+            sum_profile(&data[8..], start, &mut windows)?;
+        }
         for window in &windows {
-            xics[window.target].push((scan.time, window.sum));
+            chunk.xics[window.target].push((scan.time, window.sum));
         }
     }
-    Ok(xics)
+    Ok(chunk)
 }
 
 #[cfg(test)]

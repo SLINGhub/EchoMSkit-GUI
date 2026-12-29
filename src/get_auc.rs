@@ -16,6 +16,9 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(MISCDIR)?;
     let t_list = read_assay(&param_t.t_list, param_t.mass_tolerance)?;
     report_widths(&t_list, param_t.mass_tolerance);
+    if param_t.track_mz_drift {
+        println!("m/z drift tracking on: centers can move by up to half the XIC width per target");
+    }
     let samples = SampleList::read(Path::new("."))?;
     if samples.as_ref().is_some_and(SampleList::is_empty) {
         println!("The sample list has no names. Sample names will be blank.");
@@ -28,7 +31,14 @@ pub fn calc_auc(param_t: &Param) -> Result<(), Box<dyn Error>> {
     for batch in acq_time.chunks(workers.min(4)) {
         println!("{:?}", batch[0].file);
         let results = crate::parallel::map(batch, |acq| {
-            parse_auc(acq, &t_list, duration, workers / batch.len()).map_err(|err| err.to_string())
+            parse_auc(
+                acq,
+                &t_list,
+                duration,
+                workers / batch.len(),
+                param_t.track_mz_drift,
+            )
+            .map_err(|err| err.to_string())
         });
         // save in order, including when the same file appears twice
         for (i, (acq, result)) in batch.iter().zip(results).enumerate() {
@@ -146,6 +156,7 @@ fn parse_auc(
     t_list: &[QQ],
     duration: Option<f32>,
     workers: usize,
+    track_mz_drift: bool,
 ) -> Result<Plot, Box<dyn Error>> {
     let wiff = Path::new(DATA_DIR).join(file);
     let mut cache = TraceCache::open(&wiff);
@@ -154,8 +165,12 @@ fn parse_auc(
         .iter()
         .map(|trans| target(trans, &acquisition))
         .collect::<Result<Vec<_>, _>>()?;
+    let tracking = track_mz_drift.then_some(windows.as_slice());
     let cached = cache.as_mut().and_then(|cache| {
         cache.set_targets(&targets);
+        if let Some(bounds) = tracking {
+            cache.set_drift_windows(bounds);
+        }
         cache.load(
             &wiff,
             &plot_path(file),
@@ -164,7 +179,7 @@ fn parse_auc(
     });
     let xics = match cached {
         Some(traces) => traces,
-        None => extract_xics(&wiff, &acquisition, &targets, workers)?,
+        None => extract_xics(&wiff, &acquisition, &targets, workers, tracking)?,
     };
     let splits = duration
         .and_then(|s| acq_time::splits(&acquisition, windows, s))

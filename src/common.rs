@@ -12,6 +12,7 @@ pub struct Param {
     pub sample_duration: f32,
     // ± Da around each target, overrides the transition list xic widths when set
     pub mass_tolerance: Option<f64>,
+    pub track_mz_drift: bool,
 }
 
 fn number(value: &toml::Value) -> Option<f64> {
@@ -41,10 +42,17 @@ pub fn read_param() -> Result<Param, Box<dyn Error>> {
                 .ok_or("mass_tolerance must be a positive number of Da in param.txt")
         })
         .transpose()?;
+    let track_mz_drift = match value.get("track_mz_drift") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or("track_mz_drift must be true or false in param.txt")?,
+    };
     Ok(Param {
         t_list: PathBuf::from(transition_list),
         sample_duration: sample_duration as f32,
         mass_tolerance,
+        track_mz_drift,
     })
 }
 
