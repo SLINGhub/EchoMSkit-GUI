@@ -303,6 +303,7 @@ fn write_param(project: &Path, transitions: Option<&str>, notes: &mut Vec<String
     let text = format!(
         "transition_list = {list}\n\
          sample_duration = {duration}   # seconds of signal per ejection, {source}\n\
+         track_mz_drift = false\n\
          # mass_tolerance = 0.03   # ± Da for every transition, replaces the XIC widths in the transition list\n"
     );
     match fs::write(project.join("param.txt"), text) {

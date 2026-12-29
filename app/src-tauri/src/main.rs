@@ -477,6 +477,12 @@ fn parameter_issues(parameters: &toml::Table) -> Vec<String> {
     if positive("mass_tolerance") == Some(false) {
         issues.push("mass_tolerance must be a positive number of Da in param.txt".to_string());
     }
+    if parameters
+        .get("track_mz_drift")
+        .is_some_and(|v| !v.is_bool())
+    {
+        issues.push("track_mz_drift must be true or false in param.txt".to_string());
+    }
     issues
 }
 
@@ -900,11 +906,21 @@ fn read_data_editor_content_from_path(
     let (headers, rows) = read_csv_table(path, &fallback)?;
     let note = (kind == "transition").then(|| {
         let params = project_parameters(project);
-        if let Some(tolerance) = params.as_ref().and_then(|t| t.get("mass_tolerance")) {
-            format!("param.txt overrides every XIC width with ±{tolerance} Da.")
-        } else {
-            "XIC width is the full span. A width of 0.02 Da extracts ±0.01 Da.".to_string()
+        let mut note =
+            if let Some(tolerance) = params.as_ref().and_then(|t| t.get("mass_tolerance")) {
+                format!("param.txt overrides every XIC width with ±{tolerance} Da.")
+            } else {
+                "XIC width is the full span. A width of 0.02 Da extracts ±0.01 Da.".to_string()
+            };
+        if params
+            .as_ref()
+            .and_then(|t| t.get("track_mz_drift"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            note.push_str(" m/z drift tracking is on.");
         }
+        note
     });
     Ok(DataEditorContent {
         file,
@@ -1598,6 +1614,38 @@ fn data_editor_read_backup(
     read_data_editor_content_from_path(&project, &kind, &path)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriftSetting {
+    enabled: bool,
+    toggled_text: String,
+}
+
+// change only the root boolean in the editor buffer, preserving comments,
+// nested tables and unsaved edits until the user chooses Save
+#[tauri::command]
+fn data_editor_drift(mut text: String) -> Result<DriftSetting, String> {
+    #[derive(Deserialize)]
+    struct Parameters {
+        track_mz_drift: Option<toml::Spanned<bool>>,
+    }
+    let params = toml::from_str::<Parameters>(&text).map_err(|err| err.to_string())?;
+    let enabled = if let Some(value) = params.track_mz_drift {
+        let enabled = *value.get_ref();
+        text.replace_range(value.span(), if enabled { "false" } else { "true" });
+        enabled
+    } else {
+        // inserting at the start keeps the key outside any TOML table
+        let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+        text.insert_str(start, "track_mz_drift = true\n");
+        false
+    };
+    Ok(DriftSetting {
+        enabled,
+        toggled_text: text,
+    })
+}
+
 #[tauri::command]
 // saves one editable input file
 fn data_editor_save(
@@ -2121,6 +2169,7 @@ fn main() {
             data_editor_import_worklist,
             data_editor_read_backup,
             data_editor_save,
+            data_editor_drift,
             data_editor_restore_backup,
             data_editor_rename_backup,
             data_editor_delete_backup,
@@ -2294,7 +2343,9 @@ mod tests {
                 .issues
                 .into_iter()
                 .filter(|issue| {
-                    issue.contains("sample_duration") || issue.contains("mass_tolerance")
+                    issue.contains("sample_duration")
+                        || issue.contains("mass_tolerance")
+                        || issue.contains("track_mz_drift")
                 })
                 .collect::<Vec<_>>()
         };
@@ -2302,6 +2353,7 @@ mod tests {
             "sample_duration = 30\n",
             "sample_duration = 15.5\nmass_tolerance = 0.06\n",
             "sample_duration = 30\nmass_tolerance = 1\n",
+            "sample_duration = 30\ntrack_mz_drift = true\n",
         ] {
             assert!(issue(valid).is_empty(), "{valid}");
         }
@@ -2313,6 +2365,7 @@ mod tests {
             "sample_duration = nan\n",
             "sample_duration = 30\nmass_tolerance = 0\n",
             "sample_duration = 30\nmass_tolerance = inf\n",
+            "sample_duration = 30\ntrack_mz_drift = 1\n",
         ] {
             assert_eq!(issue(invalid).len(), 1, "{invalid}");
         }
@@ -2783,6 +2836,28 @@ mod tests {
     }
 
     #[test]
+    fn drift_toggle_only_changes_the_root_setting() {
+        let source =
+            "# 測試\n\"track_mz_drift\" = false # retain\n[other]\ntrack_mz_drift = false\n";
+        let off = data_editor_drift(source.into()).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.toggled_text, source.replacen("false", "true", 1));
+        let on = data_editor_drift(off.toggled_text).unwrap();
+        assert!(on.enabled);
+        assert_eq!(on.toggled_text, source);
+
+        let nested = "# track_mz_drift = false\n[other]\ntrack_mz_drift = true\n";
+        let absent = data_editor_drift(nested.into()).unwrap();
+        assert!(!absent.enabled);
+        assert_eq!(
+            absent.toggled_text,
+            format!("track_mz_drift = true\n{nested}")
+        );
+        assert!(data_editor_drift("track_mz_drift = 'true'".into()).is_err());
+        assert!(data_editor_drift("sample_duration = ".into()).is_err());
+    }
+
+    #[test]
     fn editor_explains_the_active_width_convention() {
         let project = TestProject::new("width_note");
         let note = || {
@@ -2797,6 +2872,9 @@ mod tests {
         assert!(note().contains("0.02 Da extracts ±0.01 Da"));
         fs::write(project.0.join("param.txt"), "mass_tolerance = 0.025\n").unwrap();
         assert!(note().contains("overrides every XIC width with ±0.025 Da"));
+        assert!(!note().contains("drift"));
+        fs::write(project.0.join("param.txt"), "track_mz_drift = true\n").unwrap();
+        assert!(note().contains("m/z drift tracking is on"));
     }
 
     #[test]

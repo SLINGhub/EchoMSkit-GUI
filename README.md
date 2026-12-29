@@ -34,7 +34,9 @@ The transition list needs a name, Q1 and Q3 column. Columns are matched by heade
 
 By default, EchoMSkit uses each scan’s calibration to locate a fixed m/z window. It sums the measured profile inside that window, including fractional contributions at the edges. If a peak drifts across an edge during an ejection, the extracted area can drop.
 
-Set `track_mz_drift = true` in `param.txt` and rerun the project to follow small shifts in MS1 and MS2. The XIC width stays the same. Its center can move by up to half the width in either direction. For a width of 0.02 Da, the center can move by ±0.01 Da, so the window can reach 0.02 Da from the original target. A `mass_tolerance` override sets the half-width for both extraction and tracking.
+To enable tracking for a project, open **Edit data → param.txt**, check **Track m/z drift**, save and rerun EchoMSkit. On the command line, set `track_mz_drift = true` in `param.txt`. Leaving the setting out keeps tracking off.
+
+Tracking applies to MS1 and MS2. The XIC width stays the same. Its center can move by up to half the width in either direction. For a width of 0.02 Da, the center can move by ±0.01 Da, so the window can reach 0.02 Da from the original target. A `mass_tolerance` override sets the half-width for both extraction and tracking.
 
 Tracking evaluates each transition and ejection separately. It estimates the peak position from the apex and its two neighbors in the calibrated scan. It requires a single peak with contiguous bins, at least three consecutive qualifying scans and a position within half the allowed shift of the target at least once. A step exceeding half the allowed shift breaks the sequence. The measured positions must span at least 10% of the allowed shift. Missing signal, multiple resolved peaks, overlapping ejections and unsupported scans retain the fixed window.
 

@@ -355,6 +355,52 @@ test("column drags respect zoom, remember each table separately and leave edits 
   assert.equal(app.get("dataEditor.dirty"), true);
 });
 
+test("drift tracking stages a parameter edit and ignores stale parses and backups", async () => {
+  const pending = deferred();
+  const app = loadApp(async (command, { text }) => {
+    assert.equal(command, "data_editor_drift");
+    if (text === "older") return pending.promise;
+    if (text === "invalid") throw new Error("invalid parameter");
+    return { enabled: false, toggledText: "track_mz_drift = true\n" + text };
+  });
+  app.context.Event = class { constructor(type) { this.type = type; } };
+  const sync = app.get("syncDriftControl");
+  const toggle = app.get("elements.trackMzDrift");
+  const editor = app.get("dataEditor");
+  editor.current = { kind: "param" };
+  const textarea = {
+    isConnected: true, value: "older", disabled: false,
+    dispatchEvent(event) {
+      assert.equal(event.type, "input");
+      app.get("markDataEditorDirty")();
+    },
+  };
+  const old = sync(textarea);
+  textarea.value = "sample_duration = 15 # edited";
+  await sync(textarea);
+  pending.resolve({ enabled: true, toggledText: "stale" });
+  await old;
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(editor.dirty, false);
+  toggle.onchange();
+  assert.equal(textarea.value, "track_mz_drift = true\nsample_duration = 15 # edited");
+  assert.equal(editor.dirty, true);
+
+  textarea.value = "invalid";
+  await sync(textarea);
+  assert.equal(toggle.indeterminate, true);
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle.onchange, null);
+  textarea.value = "backup";
+  textarea.disabled = true;
+  await sync(textarea);
+  assert.equal(toggle.indeterminate, false);
+  assert.equal(toggle.disabled, true);
+  toggle.onchange();
+  assert.equal(textarea.value, "backup");
+});
+
 test("a late worklist preview cannot replace another editor file", async () => {
   const pending = deferred();
   const app = loadApp(() => pending.promise);

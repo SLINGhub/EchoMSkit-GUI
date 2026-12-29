@@ -79,6 +79,9 @@ const elements = {
   dataEditorClose: document.querySelector("#data-editor-close"),
   dataEditorTableActions: document.querySelector("#data-editor-table-actions"),
   dataEditorWidthNote: document.querySelector("#data-editor-width-note"),
+  dataEditorDrift: document.querySelector("#data-editor-drift"),
+  trackMzDrift: document.querySelector("#track-mz-drift"),
+  driftHint: document.querySelector("#drift-hint"),
   dataEditorImportWorklist: document.querySelector("#data-editor-import-worklist"),
   dataEditorAddRow: document.querySelector("#data-editor-add-row"),
   dataEditorAddColumn: document.querySelector("#data-editor-add-column"),
@@ -617,6 +620,34 @@ function collectDataEditorInput() {
   return { kind: file.kind, text: null, headers, rows };
 }
 
+// parse the live TOML so manual edits and the checkbox use the same setting
+async function syncDriftControl(textarea) {
+  const toggle = elements.trackMzDrift;
+  const text = textarea.value;
+  const current = () => textarea.isConnected && textarea.value === text;
+  toggle.disabled = true;
+  toggle.onchange = null;
+  try {
+    const { enabled, toggledText } = await invoke("data_editor_drift", { text });
+    if (!current()) return;
+    toggle.indeterminate = false;
+    toggle.checked = enabled;
+    toggle.disabled = textarea.disabled;
+    elements.driftHint.textContent = textarea.disabled
+      ? "This backup is read-only."
+      : "Follow isolated peaks by up to half the XIC width. Save and rerun to apply.";
+    toggle.onchange = () => {
+      if (!current() || textarea.disabled || dataEditor.viewingBackup) return;
+      textarea.value = toggledText;
+      textarea.dispatchEvent(new Event("input"));
+    };
+  } catch {
+    if (!current()) return;
+    toggle.indeterminate = true;
+    elements.driftHint.textContent = "Check the syntax in param.txt. track_mz_drift must be true or false.";
+  }
+}
+
 // renders the current text or csv editor
 function renderDataEditorContent(content) {
   dataEditor.content = content;
@@ -638,14 +669,20 @@ function renderDataEditorContent(content) {
     content.file.format !== "csv" || Boolean(dataEditor.viewingBackup),
   );
   elements.dataEditorImportWorklist.classList.toggle("hidden", content.file.kind !== "sampleList");
+  elements.dataEditorDrift.classList.toggle("hidden", content.file.kind !== "param");
+  elements.trackMzDrift.onchange = null;
 
   if (content.file.format === "text") {
     const textarea = document.createElement("textarea");
     textarea.className = "data-editor-textarea";
     textarea.value = content.text ?? "";
     textarea.disabled = Boolean(dataEditor.viewingBackup);
-    textarea.addEventListener("input", markDataEditorDirty);
+    textarea.addEventListener("input", () => {
+      markDataEditorDirty();
+      syncDriftControl(textarea);
+    });
     elements.dataEditorBody.append(textarea);
+    syncDriftControl(textarea);
     return;
   }
 
